@@ -12,7 +12,7 @@ Back up **both** and keep them together: (1) the database (`docker compose exec 
 hub.sql`), (2) the secrets directory (`data/secrets`), plus the worker `state/` directories and, if the Scheduler
 is used, its SQLite file. Restore into fresh storage: start `db`, `psql < hub.sql`, restore secrets, run init
 (applies nothing already in the ledger), start the coordinator. Only one coordinator and one worker set may be
-active; there is no failover. Restore into fresh storage has **not been rehearsed in this candidate**.
+active; there is no failover. Test the restore procedure in your own environment; it has not been rehearsed in the public distribution.
 
 ## Upgrade and rollback
 

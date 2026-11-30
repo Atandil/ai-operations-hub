@@ -33,4 +33,4 @@ The adapter reads the current description but cannot attribute individual descri
 
 No rate limiting on the API; PHP's built-in server in the reference container is single-purpose and not hardened;
 `--agent-shell` and `HQ-Integrate` widen what an agent can influence; the Recovery Advisor sends case text to a
-relay you configure. See [Limitations](LIMITATIONS.md).
+relay you configure. See [Scope and deployment](SCOPE.md).

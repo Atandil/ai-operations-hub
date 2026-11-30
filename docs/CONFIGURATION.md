@@ -57,6 +57,6 @@ copies or reads CLI credentials.
 
 ## Worker host prerequisites
 
-Linux, Python 3.12 (tested), Git, one of `claude` (Claude Code) or `codex` logged in with a subscription account.
+Linux (the validated worker platform), Python 3.12, Git, one of `claude` (Claude Code) or `codex` logged in with a subscription account.
 The worker refuses to start an attempt when the login is an API-key account, and strips API-key variables from
 the agent's environment, so a stray key cannot silently bill an API account.

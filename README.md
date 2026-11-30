@@ -1,95 +1,64 @@
 # AI Operations Hub
 
-A small, self-hosted control plane that turns a task board into supervised AI-agent work. A person moves an
-Asana task into **Ready**; the Hub records the scope, hands it to an outbound-only worker that runs a coding agent
-(Claude Code or Codex) in a throw-away Git worktree, stores the **full report, patch and metrics**, delivers the
-change to Git, and checks the delivery independently before the task is allowed to close.
+AI Operations Hub is a self-hosted system for turning authorised tasks into supervised AI-agent work. Its creator uses the original installation every day for engineering and commercial client work. This repository provides the portable core of that operational system: it coordinates work, runs coding agents, records evidence and verifies Git delivery so an operator can focus on decisions and results.
 
-> **Status: v0.1 engineering reference.** Extracted from a single-owner production installation. It is a
-> working engineering reference, not a product: see [Limitations](docs/LIMITATIONS.md) before relying on it.
+An operator moves a task into **Ready** in Asana. The adapter records the request and the coordinator assigns it to an outbound worker. The worker runs Claude Code or Codex in a Git worktree, captures the report and patch, and delivers changes according to the task's scope. The adapter uses delivery evidence to decide the task's outcome.
 
-## Why it is interesting
+## What it does
 
-* **Authorisation is an event, not a status.** A *move into Ready* by the configured Asana user authorises the task. The brief records what an attempt received; the current description and subsequent owner comments can amend scope before start or before closure. Only owner comments are accepted; worker reports and automatic comments do not authorise changes. Description edits cannot be attributed, so restrict task editing to the trusted owner.
-* **At most one launch.** Assignments are idempotent on `asana:<task>:ready:<story>`; leases are fenced; an
-  attempt whose outcome is unknown is never replayed — it waits for explicit reconciliation.
-* **The agent is not trusted to deliver.** The worker, not the agent, commits, pushes and reads the result back.
-  An agent claiming success is a *claim*; completion requires trusted delivery evidence.
-* **Least privilege by default.** Outbound-only workers, separate tokens per role and worker, a non-owner database
-  role without DELETE or DDL, no shell for the agent unless the operator opts in, no deployment hooks unless
-  configured. See [Security model](docs/SECURITY.md).
-* **Full evidence, with cost.** Every attempt stores `report.md`, `changes.patch`, `delivery.json`,
-  `integration.json` and `result.json` (wall time, tokens, turns) retrievable through the authenticated API with
-  SHA-256 digests.
+- **Authorises and tracks work:** a Ready move by the configured operator starts a task; subsequent owner amendments are considered before execution and closure.
+- **Coordinates workers:** leases, fencing and idempotent assignments protect against duplicate execution; uncertain outcomes require reconciliation.
+- **Runs coding agents:** workers use authenticated Claude Code or Codex CLIs, with optional capability-based routing.
+- **Delivers and records results:** workers commit and push changes, read back delivery, and retain reports, patches, metrics and digests. Optional integration and deployment hooks are configured by the operator.
+- **Supports recovery:** an optional Recovery Advisor can propose a bounded recovery attempt; its advice is validated before use.
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-    Owner([Operator]) -- "moves task to Ready" --> Asana[(Asana project)]
-    Asana -- "poll: section_changed story" --> Adapter["Adapter (Python, stdlib)<br/>snapshot scope, idempotent assignment"]
-    Adapter -- "HQ token, HTTPS" --> API["Coordinator API (PHP)"]
-    API --- DB[(PostgreSQL<br/>hub schema)]
-    Worker["Worker (Python, outbound only)"] -- "worker token: register, claim, heartbeat, complete" --> API
-    Worker -- "runs in worktree" --> Agent["Agent CLI<br/>claude / codex"]
-    Worker -- "commit, push, read back" --> Git[(Private Git repository)]
-    Worker -- "report, patch, metrics, digests" --> API
-    Adapter -- "verified outcome: Done / Review / Failed" --> Asana
+    Owner([Operator]) -->|Ready| Asana[(Asana)]
+    Asana -->|poll| Adapter[Asana adapter]
+    Adapter -->|assignment| API[Coordinator API]
+    API --- DB[(PostgreSQL)]
+    Worker[Outbound worker] -->|claim and report| API
+    Worker -->|worktree| Agent[Claude Code / Codex]
+    Worker -->|deliver and verify| Git[(Git repository)]
+    Adapter -->|verified outcome| Asana
 ```
 
-Detail: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+The coordinator and database hold coordination state and evidence; Asana remains the task register. See [Architecture](docs/ARCHITECTURE.md) and [Security](docs/SECURITY.md).
 
-## Quickstart (local evaluation, about five minutes)
+## Quickstart
 
-Requirements: Docker with Compose v2, Python 3.12, Git. Nothing is published beyond `127.0.0.1`.
+For local evaluation, use Docker Compose v2, Python 3.12 and Git on a Linux worker host. The coordinator is exposed only on loopback. Your own desktop need not run Linux; see [Scope and deployment](docs/SCOPE.md) for component requirements.
 
 ```sh
 git clone https://github.com/Atandil/ai-operations-hub.git && cd ai-operations-hub
 export HUB_UID=$(id -u) HUB_GID=$(id -g)
-sh deploy/prepare.sh                                   # local secrets directory, no output of secrets
-docker compose -f deploy/compose.yaml up -d --build    # PostgreSQL + coordinator; init applies migrations once
-curl -s http://127.0.0.1:8080/health                   # {"status":"ok"}
+sh deploy/prepare.sh
+docker compose -f deploy/compose.yaml up -d --build
+curl -s http://127.0.0.1:8080/health  # {"status":"ok"}
 
-./examples/run-local-example.sh                        # synthetic agent: no account, no cost
-AGENT=real ./examples/run-local-example.sh             # your logged-in `claude` CLI (subscription)
+./examples/run-local-example.sh              # synthetic agent, no provider account
+AGENT=real ./examples/run-local-example.sh   # optional: logged-in Claude Code subscription
 ```
 
-The example creates a task, lets a real worker claim it, runs the agent, pushes the result to a disposable
-repository and then verifies 21 independent checks. It writes `data/example/receipt.json`. Expected output and a
-recorded run: [docs/EXAMPLE.md](docs/EXAMPLE.md). Tear down with
-`docker compose -f deploy/compose.yaml down -v && rm -rf data`.
+The example creates a task through the native API, runs a worker, pushes to a disposable repository and checks 21 outcomes. It writes `data/example/receipt.json`; see the [worked example](docs/EXAMPLE.md). Remove the local stack with `docker compose -f deploy/compose.yaml down -v && rm -rf data`. To connect Asana and configure a worker for your repositories, follow [Configuration](docs/CONFIGURATION.md).
 
-The quickstart exercises the coordinator, worker, agent, Git delivery and verification **without Asana**, using
-the native task API. Connecting Asana is documented in [docs/CONFIGURATION.md](docs/CONFIGURATION.md); the Asana
-adapter is covered by offline tests against an in-memory Asana but has **not** been run against a fresh
-Asana workspace in this candidate (see Limitations).
+## Validation and integrations
 
-## Tests
+| Area | Operational experience and public distribution coverage |
+| --- | --- |
+| Core | The original installation is in everyday use. A clean-clone Compose run of the public distribution passed health and all 21 synthetic end-to-end checks on Linux. |
+| Claude Code | Used in the original installation; the public distribution also has a recorded real-agent [example](docs/EXAMPLE.md). |
+| Asana and Codex | Used in the original installation. The public distribution's Asana adapter and Codex command construction and parsing have offline tests; the local example uses the native task API. |
+| Recovery Advisor | Used as a pilot in the original installation. The public distribution has offline tests and requires an operator-provided relay; it is disabled by default. |
 
-```sh
-scripts/test.sh          # 12 modules; protocol tests need php+pdo_pgsql and PostgreSQL binaries
-```
-
-The suite includes the real PHP front controller running against a disposable PostgreSQL cluster. The agent CLI,
-Asana and the network are faked in tests.
-
-## What is and is not included
-
-| Included (verified here) | Included, opt-in, not verified end to end | Not included |
-| --- | --- | --- |
-| Coordinator API, schema, grants, init | Recovery Advisor (needs a webhook relay you supply) | Mail, chat, workflow-automation and ticketing connectors |
-| Worker, Claude Code and Codex command construction | Direct OpenRouter key for agents (`--openrouter-key-file`) | Multi-project registry, client-specific adapters |
-| Git delivery, integration read-back | Scheduler (tested offline; no live Asana run here) | MCP server, dashboards |
-| Asana adapter (offline tests) | Deploy hooks (`--deploy-hook`, none shipped) | Any personal or client material |
-
-Provider details and the OpenRouter distinction: [docs/PROVIDERS.md](docs/PROVIDERS.md).
+The optional Scheduler, deploy hooks and provider integrations need configuration appropriate to your environment. See [Providers](docs/PROVIDERS.md) and [Scope and deployment](docs/SCOPE.md). Run the test suite with `scripts/test.sh`; protocol tests require PHP with `pdo_pgsql` and PostgreSQL binaries.
 
 ## Documentation
 
-[Architecture](docs/ARCHITECTURE.md) · [Configuration](docs/CONFIGURATION.md) · [Security model](docs/SECURITY.md) ·
-[Providers](docs/PROVIDERS.md) · [Worked example and evidence](docs/EXAMPLE.md) ·
-[Operations, backup and upgrade](docs/OPERATIONS.md) · [Worker signals](docs/WORKER_SIGNALS.md) ·
-[Limitations](docs/LIMITATIONS.md)
+[Architecture](docs/ARCHITECTURE.md) · [Configuration](docs/CONFIGURATION.md) · [Security](docs/SECURITY.md) · [Providers](docs/PROVIDERS.md) · [Worked example](docs/EXAMPLE.md) · [Operations](docs/OPERATIONS.md) · [Worker signals](docs/WORKER_SIGNALS.md) · [Scope and deployment](docs/SCOPE.md)
 
 ## Licence
 
