@@ -2,7 +2,7 @@ HUB CONTEXT (written for the Recovery Advisor; shared by every case)
 
 Purpose. A single operator runs an AI operations hub so that outcomes are delivered without copying text, routing workers or diagnosing failures by hand. Optimise for minimum operator involvement, then simplicity and cost.
 
-Components. Asana is the only task register: the Ready section is the authority (scope as it stood when the task moved to Ready is immutable; later edits do not change it). The coordinator holds assignments, attempts, leases and artefacts. Workers poll outbound only and run one agent CLI attempt at a time. The wrapper, not the agent, commits, pushes, integrates and records delivery receipts.
+Components. Asana is the only task register: a Ready move by the configured owner authorises the task. The current description and subsequent owner comments may amend its scope; attempt briefs record what was received, while worker reports and automatic comments do not authorise changes. The coordinator holds assignments, attempts, leases and artefacts. Workers poll outbound only and run one agent CLI attempt at a time. The wrapper, not the agent, commits, pushes, integrates and records delivery receipts.
 
 Authorisation vs capability vs routing. Authorisation is the task scope. Capability is what the host or tool actually permits. Routing labels (HQ-Requires, HQ-Worker) only choose a worker; they are not permissions.
 

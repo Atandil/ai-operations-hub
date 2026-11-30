@@ -34,7 +34,7 @@
 | Event | Behaviour |
 | --- | --- |
 | Duplicate polls / adapter restart | Same `request_key`, same assignment, no second launch. |
-| Scope edited after Ready | Snapshot unchanged; an *edit before start* may replace unstarted work once (amendment), never a running attempt. |
+| Scope edited after Ready | The attempt brief stays unchanged. Current description and new owner comments are checked before start and before closure; unstarted work can be replaced, and completed work can receive a linked delta continuation. Worker reports and automatic comments are excluded. New gate or routing directives follow their existing enforcement path. |
 | Worker offline | Assignment stays queued; one launch when a matching worker returns. |
 | Worker crash or lost lease | Lease expires → attempt `unknown`. Never replayed automatically; needs `reconcile` by the operator. |
 | Stale worker after lease loss | Fencing token rejected on heartbeat, upload and delivery; the agent process group is killed. |

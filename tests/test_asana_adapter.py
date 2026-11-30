@@ -112,6 +112,7 @@ class AsanaClientTests(unittest.TestCase):
 class WorkflowTests(unittest.TestCase):
     def setUp(self):
         self.asana, self.hub = Mock(), Mock()
+        self.asana.task.return_value = {"notes": "Original scope"}
         self.adapter = asana_adapter.Adapter(self.asana, self.hub,
             {'project_gid': 'p', 'since': '2026-10-26T00:00:00Z'})
         self.adapter.sections = {'ready': 'r', 'running': 'run', 'review': 'v', 'failed': 'f'}
@@ -248,6 +249,7 @@ class GateTests(unittest.TestCase):
         import datetime as dt
         self.clock = dt.datetime(2026, 10, 27, 7, 59, 59, tzinfo=dt.timezone.utc)
         self.asana, self.hub = Mock(), Mock()
+        self.asana.task.return_value = {"notes": "Original scope"}
         self.adapter = asana_adapter.Adapter(self.asana, self.hub,
             {'project_gid': 'p', 'since': '2026-10-26T00:00:00Z', 'owner_gid': self.OWNER}, now=lambda: self.clock)
         self.hub.call.side_effect = lambda m, path, body=None: (201, {'task_id': 2, 'assignment_id': 3})
@@ -587,6 +589,7 @@ class ContinuationTests(unittest.TestCase):
     """exit 0 + incomplete continues once per distinct error; everything else stays in Review."""
     def setUp(self):
         self.asana, self.hub = Mock(), Mock()
+        self.asana.task.return_value = {"notes": "Original scope"}
         self.adapter = asana_adapter.Adapter(self.asana, self.hub, {'project_gid': 'p', 'since': '2026-10-26T00:00:00Z'})
         self.adapter.sections = {'ready': 'r', 'running': 'run', 'review': 'v', 'failed': 'f', 'done': 'd'}
         self.adapter.review = Mock()
@@ -645,6 +648,29 @@ class ContinuationTests(unittest.TestCase):
         extra = self.adapter.review.call_args.args[4]
         self.assertEqual(extra[0], 'Your action: Create the Pixel ID in Ads Manager')
         self.assertIn('owner action needed', extra[1])
+
+    def test_owner_amendment_reconciles_blocker_in_bounded_continuation(self):
+        self.asana.task.return_value = {'notes': 'Public delivery is authorised.'}
+        report = 'HQ-Outcome: ' + json.dumps({'status': 'incomplete', 'error': 'visibility',
+            'completed': ['candidate'], 'pending': ['deliver and verify'], 'effects': 'known',
+            'owner_action': 'Make repository private'})
+        self.assertTrue(self.run_attempt(1, report))
+        brief = self.created[-1]['brief']
+        self.assertIn('Public delivery is authorised.', brief)
+        self.assertIn('First reconcile the reported owner action', brief)
+        self.assertIn('Never waive acceptance', brief)
+        self.asana.move.assert_not_called()
+
+    def test_owner_blocker_fails_closed_when_current_scope_unavailable(self):
+        from aihub.asana.common import AdapterError
+        self.asana.task.side_effect = AdapterError('unavailable')
+        report = 'HQ-Outcome: ' + json.dumps({'status': 'incomplete', 'error': 'visibility',
+            'completed': ['candidate'], 'pending': ['deliver'], 'effects': 'known',
+            'owner_action': 'Make repository private'})
+        with self.assertRaises(AdapterError):
+            self.run_attempt(1, report)
+        self.assertFalse(self.created)
+        self.asana.move.assert_not_called()
 
     def test_stops_without_progress_unknown_effects_review_or_missing_outcome(self):
         self.assertTrue(self.run_attempt(1, self.incomplete('a', ['step 1'])))
@@ -832,6 +858,7 @@ class RoutingTests(unittest.TestCase):
 
     def setUp(self):
         self.asana, self.hub = Mock(), Mock()
+        self.asana.task.return_value = {"notes": "Original scope"}
         self.adapter = asana_adapter.Adapter(self.asana, self.hub, {'project_gid': 'p', 'since': '2026-10-26T00:00:00Z',
                                                                     'owner_gid': 'u1'})
         self.adapter.sections = {'ready': 'r', 'running': 'run', 'review': 'v', 'failed': 'f', 'planning': 'pl'}
@@ -1268,7 +1295,8 @@ class SyncBoundaryTests(unittest.TestCase):
         a.advise = lambda *args: ([], False)
         a.advisor_digest = lambda aid, final: []
         a.continue_assignment = Mock(return_value=None)
-        a.hub_call = Mock(return_value=(200, {'assignment': {'request_key': 'k'}}))
+        a.hub_call = Mock(return_value=(200, {'assignment': {'request_key': 'k', 'brief': 'Original scope'}}))
+        asana.task.return_value = {'notes': 'Original scope'}
         a.continuation_stop = Mock(return_value='stop')
         a.review = Mock()
         a.sync('t1', 'running', [], {'id': 7, 'state': state})

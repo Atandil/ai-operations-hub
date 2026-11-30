@@ -33,6 +33,8 @@ class AmendMixin:
         (the adapter's own comments are marked) never becomes scope. Workers hold no Asana token.
         """
         info = self.asana.task(task, fresh=True)
+        if not isinstance(info, dict) or not isinstance(info.get('notes'), str):
+            raise AdapterError('Current task scope unavailable')
         notes = info.get('notes') if isinstance(info, dict) else None
         notes = notes.strip() if isinstance(notes, str) else ''
         if '[hub-scheduler-action:' in notes:
@@ -61,7 +63,8 @@ class AmendMixin:
         # A new gate or routing directive keeps its existing enforcement path: it needs a fresh Ready move.
         held = [line for line in directive_lines(notes) if changed and line.partition(':')[0] in GATE_KEYS + ROUTING_KEYS
                 and line.strip() not in brief]
-        return {'description': notes if changed else None, 'comments': comments, 'boundary': boundary, 'held': held}
+        return {'description': notes if changed else None, 'current_description': notes,
+                'comments': comments, 'boundary': boundary, 'held': held}
 
     @staticmethod
     def amendment_block(delta):
@@ -70,9 +73,9 @@ class AmendMixin:
             lines += [f'Description-SHA: {_sha(delta["description"])}',
                       'The owner changed the task description; this is now the current scope and supersedes the '
                       'description above (narrowed or removed requirements and stops apply):',
-                      delta['description'][:16000]]
+                      delta['description']]
         for at, text in delta['comments']:
-            lines.append(f'Owner comment {at.strftime("%Y-%m-%d %H:%M:%S")} UTC (actionable, newer than the brief):\n{text[:3000]}')
+            lines.append(f'Owner comment {at.strftime("%Y-%m-%d %H:%M:%S")} UTC (actionable, newer than the brief):\n{text}')
         if delta['boundary']:
             stamp = delta['boundary'].astimezone(dt.timezone.utc).strftime('%Y-%m-%dT%H:%M:%S.%f') + 'Z'
             lines.append(f'Amendments considered up to {stamp}')
@@ -84,7 +87,10 @@ class AmendMixin:
         block = self.amendment_block(delta) + tail
         if len(base.encode()) + len(block.encode()) > 32000:
             base = base.split('\n\nContext before this Ready move', 1)[0]
-        return (base + block).encode()[:32000].decode(errors='ignore')
+        if len(block.encode()) > 32000:
+            raise AdapterError('Current owner amendment exceeds the assignment brief limit')
+        base = base.encode()[:32000 - len(block.encode())].decode(errors='ignore')
+        return base + block
 
     def amendment_needed(self, task, stories, brief):
         """The delta to apply, or None (unchanged, or only held directive changes: those need a fresh Ready move)."""

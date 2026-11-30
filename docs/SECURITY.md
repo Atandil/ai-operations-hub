@@ -8,13 +8,15 @@ a multi-tenant or hostile-agent sandbox.
 | Boundary | Control |
 | --- | --- |
 | Who may start work | Only a Ready move by `owner_gid`, after `since`. Seeing a task in Ready authorises nothing. |
-| What an attempt may do | The immutable brief; `HQ-Access`; the worker's own permission mode. Labels such as `HQ-Requires` route work, they are not permissions. |
+| What an attempt may do | The owner-authorised task scope, including current description and subsequent owner comments; each attempt brief records what it received. `HQ-Access` and the worker's own permission mode also apply. Labels such as `HQ-Requires` route work, they are not permissions. |
 | Credentials | Separate secrets: Asana token (adapter host only), HQ token (adapter/operator), one token per worker, database admin (init only), database runtime role. The agent never receives the coordinator, Asana or database credentials. |
 | Database | Runtime role `hub_runtime`: no superuser, no DDL, no DELETE, cannot create objects in `public`; explicit column-level UPDATE grants; `statement_timeout`. Migrations are checksum-protected. |
 | Transport | The API rejects non-HTTPS requests; clients refuse `http://` except `--allow-loopback-http` for 127.0.0.1. Tokens are matched by SHA-256 with constant-time comparison. |
 | Worker | No inbound port. Fencing token on heartbeat, upload and delivery; self-fencing kills the agent when the lease is lost. Agent environment is filtered. Bash for the agent is off unless `--agent-shell`. |
 | Delivery | Performed by the worker process, not the agent; the branch is read back; pushes only from the configured clone with a repository-scoped deploy key. Deploy hooks exist only if the operator installs them by name. |
 | Disclosure | The worker advertises observed capabilities only; SSH config aliases are advertised only with `--advertise-ssh-config`. |
+
+The adapter reads the current description but cannot attribute individual description edits to a user. Restrict task editing to the trusted owner; only comments by the configured owner are accepted as amendments. The adapter excludes marked automation and worker reports.
 
 ## Operator checklist
 

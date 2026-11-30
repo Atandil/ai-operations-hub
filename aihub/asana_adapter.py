@@ -9,7 +9,7 @@ One poll cycle (`run_once`), run on the coordinator host by a timer:
   (`POST /v1/assignments` is idempotent on it), so polling, restarts and duplicate reads
   resolve to the same assignment.
 * At that event the task name/notes are snapshotted into the immutable `brief`. Later
-  edits never change it; a re-entry into Ready is a new authorization linked through
+  owner amendments can replace unstarted work or create a linked delta before closure; the original brief remains evidence. A re-entry into Ready is a new authorization linked through
   `previous_assignment_id` and refused by Coordinator while the previous one is active or
   `unknown` (reconcile first).
 * Current routing (when enabled): leased work enters Running; unknown/quota
