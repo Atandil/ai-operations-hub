@@ -4,6 +4,8 @@ AI Operations Hub is a self-hosted system for turning authorised tasks into supe
 
 An operator moves a task into **Ready** in Asana. The adapter records the request and the coordinator assigns it to an outbound worker. The worker runs Claude Code or Codex in a Git worktree, captures the report and patch, and delivers changes according to the task's scope. The adapter uses delivery evidence to decide the task's outcome.
 
+In the creator’s broader operational architecture, n8n connects services and handles deterministic workflows, schedules and notifications alongside agent execution. OpenRouter adds model choice and cost-aware routes for bounded AI work. The portable core in this repository is complemented by these operational integrations; see [Architecture](docs/ARCHITECTURE.md#broader-operational-architecture).
+
 ## What it does
 
 - **Authorises and tracks work:** a Ready move by the configured operator starts a task; subsequent owner amendments are considered before execution and closure.
@@ -24,9 +26,13 @@ flowchart LR
     Worker -->|worktree| Agent[Claude Code / Codex]
     Worker -->|deliver and verify| Git[(Git repository)]
     Adapter -->|verified outcome| Asana
+    Adapter -.->|recovery relay| N8N[n8n workflows]
+    N8N -.->|model fallback| OR[OpenRouter]
+    Worker -.->|optional direct access| OR
+    N8N -.->|integrations and notifications| Services[External services]
 ```
 
-The coordinator and database hold coordination state and evidence; Asana remains the task register. The original installation recorded 197 worker-delivered commits over five weeks; see the [usage evidence](docs/EXAMPLE.md#anonymised-usage-evidence). See [Architecture](docs/ARCHITECTURE.md) and [Security](docs/SECURITY.md).
+The coordinator and database hold coordination state and evidence; Asana remains the task register. Dotted links show integrations in the broader installation, with the worker route configurable independently of the recovery relay. The original installation recorded 197 worker-delivered commits over five weeks; see the [usage evidence](docs/EXAMPLE.md#anonymised-usage-evidence). See [Architecture](docs/ARCHITECTURE.md) and [Security](docs/SECURITY.md).
 
 ## Quickstart
 
