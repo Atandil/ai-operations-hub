@@ -26,7 +26,7 @@ flowchart LR
     Adapter -->|verified outcome| Asana
 ```
 
-The coordinator and database hold coordination state and evidence; Asana remains the task register. See [Architecture](docs/ARCHITECTURE.md) and [Security](docs/SECURITY.md).
+The coordinator and database hold coordination state and evidence; Asana remains the task register. The original installation recorded 197 worker-delivered commits over five weeks; see the [usage evidence](docs/EXAMPLE.md#anonymised-usage-evidence). See [Architecture](docs/ARCHITECTURE.md) and [Security](docs/SECURITY.md).
 
 ## Quickstart
 

@@ -14,4 +14,4 @@ The validated Linux environment used Debian/Ubuntu-class Linux, Python 3.12.3, P
 
 The Compose configuration binds the coordinator to loopback for evaluation. For network access, configure TLS and a hardened PHP runtime as described in [Configuration](CONFIGURATION.md) and [Security](SECURITY.md). The system is designed for trusted operators and agents, not as a hostile-agent sandbox; the API has no rate limiting. Agent shell access and main integration are opt-in. The Recovery Advisor sends case text to the relay you configure.
 
-Back up the database, secrets and worker state together. The documented restore procedure has not been rehearsed in the public distribution; test it for your environment. Unknown execution outcomes require operator reconciliation. See [Operations](OPERATIONS.md).
+Back up the database, secrets and worker state together. Unknown execution outcomes require operator reconciliation. See [Operations](OPERATIONS.md).
