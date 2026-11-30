@@ -1,5 +1,5 @@
 [Unit]
-Description=AI Ops Hub worker: one outbound poll cycle
+Description=AI Operations Hub worker: one outbound poll cycle
 After=network-online.target
 
 [Service]

@@ -2,7 +2,7 @@
 import base64
 import json
 
-from .common import AdapterError, TERMINAL
+from .common import AdapterError, TERMINAL, GATE_KEYS
 from .completion import SUCCESS
 
 
@@ -40,11 +40,17 @@ class HandoffMixin:
             final = 'Done' if outcome else target.capitalize()
             if shown == 'incomplete':
                 # One comment per assignment: the continuation decision is a line of its review comment.
-                stop = self.continuation_stop(aid)
+                delta = None
+                if claim.get('owner_action'):
+                    old = self.assignment_view(aid)['assignment']
+                    delta = self.amendments(task, stories, old['brief'])
+                    if delta and any(line.partition(':')[0] in GATE_KEYS for line in delta['held']):
+                        delta = None
+                stop = self.continuation_stop(aid, reconcile_owner=True) if delta else self.continuation_stop(aid)
                 if stop is None:
                     self.review(task, stories, aid, shown,
                                 ['Continuing automatically: the one continuation of this Ready move.'])
-                    stop = self.continue_assignment(aid, task, stories)  # a Coordinator error raises; the next poll retries
+                    stop = self.continue_assignment(aid, task, stories, delta)  # a Coordinator error raises; the next poll retries
                     if stop is None:
                         return
                     self.comment_once(task, stories, f'[hq-a{aid}:no-continue]',
@@ -52,7 +58,7 @@ class HandoffMixin:
                 else:
                     action = str(claim.get('owner_action') or '').strip() \
                         or self.__dict__.get('routes', {}).get(aid, {}).get('action', '')
-                    advice, recovering = self.advise(task, aid, state, claim, stop, held)
+                    advice, recovering = self.advise(task, aid, state, claim, stop, held, stories)
                     advice += [] if recovering else self.advisor_digest(aid, final)
                     self.review(task, stories, aid, shown,
                                 ([f'Your action: {action[:300]}'] if action else [])
@@ -60,7 +66,7 @@ class HandoffMixin:
                     if recovering:
                         return  # stays Running for the one recovery attempt
             else:
-                advice, recovering = ([], False) if outcome or state == 'cancelled' else self.advise(task, aid, state, claim, None, held)
+                advice, recovering = ([], False) if outcome or state == 'cancelled' else self.advise(task, aid, state, claim, None, held, stories)
                 advice += [] if recovering else self.advisor_digest(aid, final)
                 self.review(task, stories, aid, shown, advice)
                 if recovering:

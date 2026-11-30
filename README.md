@@ -1,17 +1,16 @@
-# AI Ops Hub (working name)
+# AI Operations Hub
 
 A small, self-hosted control plane that turns a task board into supervised AI-agent work. A person moves an
-Asana task into **Ready**; the Hub freezes that scope, hands it to an outbound-only worker that runs a coding agent
+Asana task into **Ready**; the Hub records the scope, hands it to an outbound-only worker that runs a coding agent
 (Claude Code or Codex) in a throw-away Git worktree, stores the **full report, patch and metrics**, delivers the
 change to Git, and checks the delivery independently before the task is allowed to close.
 
-> **Status: v0.1 release candidate, private.** Extracted from a single-owner production installation. It is a
+> **Status: v0.1 engineering reference.** Extracted from a single-owner production installation. It is a
 > working engineering reference, not a product: see [Limitations](docs/LIMITATIONS.md) before relying on it.
 
 ## Why it is interesting
 
-* **Authorisation is an event, not a status.** Only a *move into Ready* by the configured Asana user authorises
-  one attempt. The task text is snapshotted at that moment and later edits cannot widen it.
+* **Authorisation is an event, not a status.** A *move into Ready* by the configured Asana user authorises the task. The brief records what an attempt received; the current description and subsequent owner comments can amend scope before start or before closure. Only owner comments are accepted; worker reports and automatic comments do not authorise changes. Description edits cannot be attributed, so restrict task editing to the trusted owner.
 * **At most one launch.** Assignments are idempotent on `asana:<task>:ready:<story>`; leases are fenced; an
   attempt whose outcome is unknown is never replayed — it waits for explicit reconciliation.
 * **The agent is not trusted to deliver.** The worker, not the agent, commits, pushes and reads the result back.
@@ -45,7 +44,7 @@ Detail: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 Requirements: Docker with Compose v2, Python 3.12, Git. Nothing is published beyond `127.0.0.1`.
 
 ```sh
-git clone <this repository> ai-ops-hub && cd ai-ops-hub
+git clone https://github.com/Atandil/ai-operations-hub.git && cd ai-operations-hub
 export HUB_UID=$(id -u) HUB_GID=$(id -g)
 sh deploy/prepare.sh                                   # local secrets directory, no output of secrets
 docker compose -f deploy/compose.yaml up -d --build    # PostgreSQL + coordinator; init applies migrations once
@@ -62,13 +61,13 @@ recorded run: [docs/EXAMPLE.md](docs/EXAMPLE.md). Tear down with
 
 The quickstart exercises the coordinator, worker, agent, Git delivery and verification **without Asana**, using
 the native task API. Connecting Asana is documented in [docs/CONFIGURATION.md](docs/CONFIGURATION.md); the Asana
-adapter is covered by 82 + 12 offline tests against an in-memory Asana but has **not** been run against a fresh
+adapter is covered by offline tests against an in-memory Asana but has **not** been run against a fresh
 Asana workspace in this candidate (see Limitations).
 
 ## Tests
 
 ```sh
-scripts/test.sh          # 11 modules, 239 tests; protocol tests need php+pdo_pgsql and PostgreSQL binaries
+scripts/test.sh          # 12 modules; protocol tests need php+pdo_pgsql and PostgreSQL binaries
 ```
 
 The suite includes the real PHP front controller running against a disposable PostgreSQL cluster. The agent CLI,
@@ -90,9 +89,8 @@ Provider details and the OpenRouter distinction: [docs/PROVIDERS.md](docs/PROVID
 [Architecture](docs/ARCHITECTURE.md) · [Configuration](docs/CONFIGURATION.md) · [Security model](docs/SECURITY.md) ·
 [Providers](docs/PROVIDERS.md) · [Worked example and evidence](docs/EXAMPLE.md) ·
 [Operations, backup and upgrade](docs/OPERATIONS.md) · [Worker signals](docs/WORKER_SIGNALS.md) ·
-[Limitations](docs/LIMITATIONS.md) · [Licence and name options](docs/LICENCE_AND_NAME.md)
+[Limitations](docs/LIMITATIONS.md)
 
 ## Licence
 
-No licence has been granted yet; all rights are reserved until the owner decides. Options are in
-[docs/LICENCE_AND_NAME.md](docs/LICENCE_AND_NAME.md).
+Licensed under the [Apache License 2.0](LICENSE).

@@ -35,6 +35,7 @@ class AdvisorBoundaryTests(unittest.TestCase):
                'recovery_advisor': {'enabled': True, 'journal': str(self.journal), 'url': 'http://relay.invalid/x',
                                     'token_file': str(token), 'stop_file': str(Path(self.tmp.name) / 'off')}}
         self.asana, self.hub = Mock(), Mock()
+        self.asana.task.return_value = {"notes": "Original scope"}
         self.adapter = asana_adapter.Adapter(self.asana, self.hub, cfg)
         self.adapter.sections = {'ready': 'r', 'running': 'run', 'review': 'v', 'failed': 'f', 'done': 'd'}
         self.adapter.review = Mock()
@@ -76,6 +77,28 @@ class AdvisorBoundaryTests(unittest.TestCase):
         self.run_attempt(2, self.report(completed=['s1']))  # progress: the ordinary continuation
         self.assertEqual(self.created[-1]['request_key'], self.key + '-c2')
         self.assertFalse(self.journal.exists())
+
+    def test_advisor_case_includes_current_scope(self):
+        self.asana.task.return_value = {'notes': 'Public delivery is authorised.'}
+        model = Mock(return_value=reply(advice()))
+        self.run_attempt(1, self.report(), model=model)
+        self.assertIn('Public delivery is authorised.', model.call_args.args[3])
+
+    def test_comment_amendment_keeps_current_description_in_advisor_case(self):
+        self.adapter.config['owner_gid'] = 'owner'
+        self.asana.task.return_value = {'notes': 'Original scope'}
+        self.hub.call.side_effect = None
+        self.hub.call.return_value = (200, {'assignment': {'request_key': self.key, 'task_id': 5,
+            'brief': 'Original scope\nscope snapshot taken 2026-11-30T15:00:00Z',
+            'providers': ['codex'], 'requirements': [], 'access': 'workspace-write', 'timeout_seconds': 3600},
+            'attempts': [], 'workers': []})
+        self.stories = [{'resource_subtype': 'comment_added', 'created_at': '2026-11-30T15:01:00Z',
+                         'created_by': {'gid': 'owner'}, 'text': 'Public delivery is authorised.'}]
+        model = Mock(return_value=reply(advice()))
+        self.run_attempt(1, self.report(), model=model)
+        case = model.call_args.args[3]
+        self.assertIn('Original scope', case)
+        self.assertIn('Public delivery is authorised.', case)
 
     def test_one_deduplicated_call_and_one_validated_recovery(self):
         model = Mock(return_value=reply(advice()))

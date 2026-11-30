@@ -1,5 +1,5 @@
 [Unit]
-Description=AI Ops Hub: one Asana adapter poll cycle
+Description=AI Operations Hub: one Asana adapter poll cycle
 After=network-online.target
 
 [Service]

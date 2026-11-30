@@ -88,9 +88,9 @@ class DeliveryGuard(base.GitDelivery):
 
     def test_loss_between_integration_and_deploy_reports_partial_receipt(self):
         workdir, artifacts = self.task_branch()
-        self.assignment['brief'] = 'HQ-Integrate: main\nHQ-Deploy: soho-worker'
+        self.assignment['brief'] = 'HQ-Integrate: main\nHQ-Deploy: example-worker'
         ran = []
-        self.worker.deploy_hooks = {'soho-worker': '/bin/true'}
+        self.worker.deploy_hooks = {'example-worker': '/bin/true'}
         self.worker.deploy = lambda *a: ran.append(a) or {'deployed': True}
         # live for branch+main push, then the lease is lost at the deploy check
         self.reply(LIVE, (409, {'error': 'lease_lost'}))

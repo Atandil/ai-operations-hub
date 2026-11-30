@@ -84,7 +84,7 @@ class CompletionMixin:
         except (KeyError, ValueError, TypeError, AttributeError, OSError):
             return False
 
-    def continuation_stop(self, aid):
+    def continuation_stop(self, aid, reconcile_owner=False):
         """why an exit-0 incomplete run is NOT continued automatically, or None when it may be.
 
         At most one automatic continuation per Ready authorization: a run that is itself a continuation
@@ -97,7 +97,7 @@ class CompletionMixin:
         if claim.get('status') != 'incomplete':
             return ('no HQ-Outcome line' if not claim else f'outcome {claim.get("status")!r}') + '; not continued'
         action = str(claim.get('owner_action') or '').strip()
-        if action:
+        if action and not reconcile_owner:
             return f'owner action needed: {action[:300]}'
         if not str(claim.get('error') or '').strip():
             return 'the incomplete outcome names no underlying error'
@@ -161,7 +161,7 @@ class CompletionMixin:
             raise AdapterError(f'Coordinator assignment {aid}: HTTP {status}')
         return view
 
-    def continue_assignment(self, aid, task=None, stories=()):
+    def continue_assignment(self, aid, task=None, stories=(), delta=None):
         """Create the one linked continuation (`<key>-c<aid>`) with the predecessor's immutable brief.
 
         Idempotent through Coordinator: once created it is the task's latest assignment, so the predecessor is never
@@ -184,7 +184,11 @@ class CompletionMixin:
                 + f'Pending: {json.dumps(pending)[:4000]}')
         brief = old['brief'].split(CONTINUATION_NOTE, 1)[0]
         # Owner amendments made during the run travel with this one continuation (no extra budget, no reset).
-        delta = self.amendment_needed(task, stories, old['brief']) if task else None
+        delta = delta or (self.amendment_needed(task, stories, old['brief']) if task else None)
+        if delta and claim.get('owner_action'):
+            note += ('\nFirst reconcile the reported owner action against current owner scope. Continue only '
+                     'outstanding authorised work if resolved; otherwise report the genuine owner action. '
+                     'Never waive acceptance or repeat completed or unknown effects.')
         brief = (self.amended_brief(old['brief'], delta, CONTINUATION_NOTE + note) if delta
                  else (brief + CONTINUATION_NOTE + note).encode()[:32000].decode(errors='ignore'))
         body = {'request_key': f'{old["request_key"]}-c{aid}', 'task_id': int(old['task_id']), 'brief': brief,

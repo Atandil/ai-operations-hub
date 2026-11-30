@@ -16,19 +16,7 @@ active; there is no failover. Restore into fresh storage has **not been rehearse
 
 ## Upgrade and rollback
 
-Pin a release by commit digest (see the release notes of this candidate). To upgrade: stop the adapter timer and
-workers, back up, `git pull` the pinned tag, `docker compose … up -d --build` (init applies only new migrations),
+Pin a release by commit digest (check the repository history). To upgrade: stop the adapter timer and
+workers, back up, check out the pinned commit, `docker compose … up -d --build` (init applies only new migrations),
 start workers. Migrations are additive and checksum-protected; to roll back the code, restore the pre-upgrade
 database dump with the previous release, because applied migrations are not reversed.
-
-## Private maintenance and upstream approach
-
-* The candidate lives in its own private repository with a **fresh root commit** and no inherited history.
-* The source (private) installation keeps its own history. Generic fixes flow candidate → source by reviewed
-  cherry-pick or by vendoring a tagged snapshot under an explicit path; source → candidate only by re-implementing
-  a reviewed generic patch with synthetic tests and a neutral commit message. Never merge branches across the two
-  and never attach private patches, logs or task links to candidate issues.
-* Every change re-runs `scripts/test.sh`, `scripts/scan_sensitive.py` plus a secret scanner (Gitleaks), and (for release) the
-  clean-clone install and `examples/run-local-example.sh`.
-* Budget: roughly 2–4 hours a month for dependency and provider-CLI changes, plus a day per supported-platform or
-  provider change. If that is exceeded for two months, freeze features and narrow the supported matrix.

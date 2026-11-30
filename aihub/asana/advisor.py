@@ -267,24 +267,34 @@ class AdvisorMixin:
                             owner_free=target == 'done', unsafe=state == 'unknown')
         self.advisor_milestone(cfg, journal)
 
-    def advise(self, task, aid, state, claim, stop, review_held=False):
+    def advise(self, task, aid, state, claim, stop, review_held=False, stories=()):
         """(Extra Review-comment lines, whether) a recovery attempt is queued. Never raises into the escalation."""
         cfg = self.advisor_config()
         if not cfg or state == 'cancelled':
             return [], False
         try:
-            return self._advise(cfg, task, aid, state, claim, stop, review_held)
+            return self._advise(cfg, task, aid, state, claim, stop, review_held, stories)
         except (AdapterError, OSError, ValueError, KeyError, TypeError) as error:
             # A failing advisor (or Coordinator call inside it) must never block the original escalation or retry.
             self.actions.append({'action': 'advisor-error', 'task': task, 'error': error.__class__.__name__})
             return [], False
 
-    def _advise(self, cfg, task, aid, state, claim, stop, review_held):
+    def _advise(self, cfg, task, aid, state, claim, stop, review_held, stories):
         journal = self.advisor_journal(cfg)
         view = self.assignment_view(aid)
         old = view['assignment']
+        delta = self.amendments(task, stories, old['brief'])
+        if delta:
+            view = dict(view, assignment=dict(old, brief=self.amended_brief(old['brief'], delta)))
+            view['current_scope'] = (('Current task description:\n' + delta['current_description'] + '\n')
+                                     if not delta['description'] else '') + self.amendment_block(delta)
+            if len(view['current_scope']) > 32000:
+                raise AdapterError('Current owner scope exceeds the advisor case limit')
+            old = view['assignment']
         key = CONTINUATION.sub('', old['request_key'])
         mine = journal.cases().get(key)
+        if mine and delta:
+            return ['Recovery Advisor: previous advice predates the current scope and was not used.'], False
         if mine and mine.get('aid') != aid:
             return [f'Recovery Advisor: already consulted for this Ready move (assignment {mine.get("aid")}); '
                     f'the one advice and one recovery attempt are used.'], False
@@ -303,7 +313,7 @@ class AdvisorMixin:
         status, reply = self.hub_call('GET', '/v1/workers')
         workers = [{'worker': w.get('worker_key'), 'capabilities': w.get('capabilities')}
                    for w in (reply.get('workers') or [])] if status == 200 else []
-        return {'task_scope': scrub(old.get('brief'), 3500), 'requirements': old.get('requirements'),
+        return {'task_scope': scrub(view.get('current_scope') or old.get('brief'), 32000), 'requirements': old.get('requirements'),
                 'providers': old.get('providers'), 'assignment_state': state,
                 'state_reason': scrub(old.get('state_reason'), 300),
                 'attempts': [{k: a.get(k) for k in ('worker', 'provider', 'exit_code', 'status')} for a in attempts[-3:]],
