@@ -1,0 +1,16 @@
+{
+  "project_gid": "REPLACE_WITH_ASANA_PROJECT_GID",
+  "workspace_gid": "REPLACE_WITH_ASANA_WORKSPACE_GID",
+  "owner_gid": "REPLACE_WITH_YOUR_ASANA_USER_GID",
+  "since": "REPLACE_WITH_INSTALLATION_TIME_e.g._2026-12-01T09:00:00+00:00",
+  "project_tag": "hub",
+  "timezone": "UTC",
+  "accepted_outcome": "Done",
+  "hq_url": "https://hub.example.org",
+  "hq_token_file": "/etc/ai-ops-hub/hq-token",
+  "asana_token_file": "/etc/ai-ops-hub/asana-token",
+  "github_repo": "your-account/your-private-repository",
+  "people_file": "/etc/ai-ops-hub/people.json",
+  "scheduler_state": "/var/lib/ai-ops-hub/scheduler.sqlite",
+  "recovery_advisor": {"enabled": false}
+}

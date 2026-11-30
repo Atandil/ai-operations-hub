@@ -1,0 +1,19 @@
+[Unit]
+Description=AI Ops Hub worker: one outbound poll cycle
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=hub-worker
+WorkingDirectory=/opt/ai-ops-hub
+# The agent CLI login (e.g. `claude`, `codex`) lives in this user's home and is never copied elsewhere.
+EnvironmentFile=-/etc/ai-ops-hub/worker.env
+ExecStart=/usr/bin/python3 -m aihub.worker_client --url ${HUB_URL} --token-file /etc/ai-ops-hub/worker-token \
+  --state /var/lib/ai-ops-hub-worker/state --workdir /var/lib/ai-ops-hub-worker/work \
+  --provider claude --repo /var/lib/ai-ops-hub-worker/repo --push
+NoNewPrivileges=true
+ProtectSystem=strict
+PrivateTmp=true
+ReadWritePaths=/var/lib/ai-ops-hub-worker %h
+# No inbound port is needed; the worker only makes outbound HTTPS calls.
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX

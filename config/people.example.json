@@ -1,0 +1,7 @@
+{
+  "default_author": "owner",
+  "project_result_recipients": {},
+  "people": {
+    "owner": {"name": "Owner", "aliases": ["owner"], "chat_id": null}
+  }
+}

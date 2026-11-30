@@ -1,0 +1,13 @@
+# Local state, credentials and runtime data: never commit.
+/data/
+.env
+.env.*
+!.env.example
+*.local
+secrets/
+*.pem
+*.key
+config/people.json
+config/adapter.json
+__pycache__/
+*.pyc

@@ -1,0 +1,416 @@
+"""Completion target, converged-deployment checks and Review comments."""
+import json
+import re
+from pathlib import Path
+
+from .. import registry
+from ..worker_outcome import parse_outcome
+from .common import AdapterError, INTEGRATION_REQUIREMENTS
+
+
+SUCCESS = ('success', 'done')
+CONTINUE_EFFECTS = ('none', 'known')
+REVISION = r'(?:\s+(?:at\s+)?(?P<sha>[0-9a-f]{7,40}))?'
+MAIN_STEP = re.compile(r'(?:wrapper\s+)?(?:merge|integrat(?:e|es|ion))\s+(?:into|to)\s+(?:private\s+)?main' + REVISION, re.I)
+DEPLOY_STEP = re.compile(r'deploy(?:s)?\s+(?:to\s+)?(?P<target>[\w-]+)' + REVISION, re.I)
+DEPLOY_READBACK = re.compile(
+    r'(?:verify (?:deployment|deployed revision|(?:deployed )?sha)|post[- ]deploy verification of the rollout)'
+    r'(?: on (?P<target>[\w-]+))?' + REVISION, re.I)
+DEPLOYED_SHA_FILE = '/srv/ai-ops-hub/DEPLOYED_SHA'  # optional install marker; override with config.deployed_sha_file
+FRESH_SECONDS = 900  # same freshness as hub_watch.WORKER_FRESH_SECONDS
+CONTINUATION_NOTE = '\n\n--- HQ automatic continuation ---\n'
+
+
+def _full_sha(value):
+    return isinstance(value, str) and re.fullmatch(r'[0-9a-f]{40}', value) is not None
+
+
+class CompletionMixin:
+    def claimed_outcome(self, aid):
+        """The report's last `HQ-Outcome` object ({} when absent or invalid) and whether it raised `HQ-Review`."""
+        _, contents = self.attempt_artifacts(aid)
+        report = contents.get('report.md', (None, b''))[1].decode(errors='replace')
+        claim, review = parse_outcome(report)
+        if claim.get('status') == 'incomplete' and not review and self.verification_only(claim, contents):
+            claim = dict(claim, status='success')
+        return claim, review
+
+    def owner_blocked(self, aid):
+        """A run that did all independent work and ended on a genuine owner-only step, with no failed delivery step.
+
+        Such a run belongs in Review; a failed integration, push or deployment stays a failure.
+        """
+        claim, _ = self.claimed_outcome(aid)
+        if claim.get('status') != 'incomplete' or not str(claim.get('owner_action') or '').strip() \
+                or not claim.get('completed') or claim.get('effects') not in ('none', 'known'):
+            return False
+        _, contents = self.attempt_artifacts(aid)
+        try:
+            merged = json.loads(contents['integration.json'][1]) if 'integration.json' in contents else {}
+            delivery = json.loads(contents['delivery.json'][1]) if 'delivery.json' in contents else {}
+            return not (merged.get('integration_error') or merged.get('push_error')
+                        or any(d.get('deployed') is not True and not d.get('converging') for d in merged.get('deployments') or [])
+                        or any(delivery.get(k) for k in ('git_error', 'push_error', 'read_only_violation')))
+        except (ValueError, TypeError, AttributeError):
+            return False
+
+    @staticmethod
+    def verification_only(claim, contents):
+        """An incomplete run whose every Pending item the wrapper's trusted evidence already covers.
+
+        Same conservative reconciliation as the continuation brief (`reconcile_pending`); unknown effects, no
+        pending items, or any uncovered, ambiguous or conflicting item keeps the run incomplete.
+        """
+        pending = [str(p) for p in claim.get('pending') or []]
+        return bool(pending) and not str(claim.get('owner_action') or '').strip() \
+            and claim.get('effects') in CONTINUE_EFFECTS \
+            and not CompletionMixin.reconcile_pending(pending, contents)[1]
+
+    def convergence_pending(self, aid):
+        """True while a verified success still waits on `hub-adapter` converging to the integrated main.
+
+        Coordinator reads its own DEPLOYED_SHA; any other converging target has no readable evidence here and keeps the
+        existing semantics (Done does not wait). The task stays Running and no assignment is created meanwhile.
+        """
+        _, contents = self.attempt_artifacts(aid)
+        try:
+            merged = json.loads(contents['integration.json'][1])
+            main = merged.get('main_sha')
+            if not _full_sha(main) or not any(isinstance(d, dict) and d.get('converging') and d.get('name') == 'hub-adapter'
+                                              for d in merged.get('deployments') or []):
+                return False
+            path = Path(self.config.get('deployed_sha_file') or DEPLOYED_SHA_FILE)
+            return path.read_text().strip() != main if path.exists() else False
+        except (KeyError, ValueError, TypeError, AttributeError, OSError):
+            return False
+
+    def continuation_stop(self, aid):
+        """why an exit-0 incomplete run is NOT continued automatically, or None when it may be.
+
+        At most one automatic continuation per Ready authorization: a run that is itself a continuation
+        (`<key>-c<aid>`) is never continued again, whatever its error key. A run needing an owner action
+        (`owner_action`), with no completed step, unknown effects or an owner hold (`HQ-Review`) stops too.
+        """
+        claim, review = self.claimed_outcome(aid)
+        if review:
+            return 'the agent requested an owner decision (HQ-Review)'
+        if claim.get('status') != 'incomplete':
+            return ('no HQ-Outcome line' if not claim else f'outcome {claim.get("status")!r}') + '; not continued'
+        action = str(claim.get('owner_action') or '').strip()
+        if action:
+            return f'owner action needed: {action[:300]}'
+        if not str(claim.get('error') or '').strip():
+            return 'the incomplete outcome names no underlying error'
+        if claim.get('effects') not in CONTINUE_EFFECTS:
+            return 'side effects are unknown; reconcile them before re-arming'
+        if not any(str(c).strip() for c in claim.get('completed') or []):
+            return 'no completed step (no meaningful progress)'
+        if re.search(r'-[ca]\d+', self.assignment_view(aid)['assignment']['request_key']):
+            return 'this Ready move was already continued once'
+        route = self.__dict__.setdefault('routes', {})[aid] = self.continuation_route(claim, aid)
+        return route['stop']
+
+    def continuation_route(self, claim, aid):
+        """Requirements for the continuation: the original set plus validated canonical `needs` of the claim.
+
+        Malformed needs stop (never dropped silently). A permanent capability mismatch (no registered worker
+        offers the full set, or the pin prevents it) stops with one concrete owner action; an offline or busy
+        worker is only temporary, so the continuation is queued as usual.
+        """
+        old = self.assignment_view(aid)['assignment']
+        reqs = list(old['requirements'])
+        needs = claim.get('needs')
+        if needs in (None, []):
+            return {'stop': None, 'requirements': reqs}
+        if isinstance(needs, str) and needs.strip():
+            needs = [needs]  # a single label string equals a one-element list; same validation follows
+        bad = [needs] if not isinstance(needs, list) else [n for n in needs if not isinstance(n, str) or n != registry.canonical_capability(n)
+               or (n not in INTEGRATION_REQUIREMENTS and not registry.TYPED_REQUIREMENT.fullmatch(n))]
+        if bad or len(needs) > 8:
+            shown = json.dumps(bad or needs)[:200]
+            return {'stop': f'malformed needs {shown} in HQ-Outcome (use canonical labels, max 8)',
+                    'action': f'Fix the needs the agent reported ({shown}) or add the missing capability to the task, then move it to Ready.'}
+        reqs += [n for n in dict.fromkeys(needs) if not registry.capability_satisfied(n, reqs)]
+        if len(reqs) > 20:
+            return {'stop': 'continuation requirements exceed the Coordinator limit of 20 labels',
+                    'action': 'Reduce the task requirements, then move it to Ready.'}
+        status, reply = self.hub_call('GET', '/v1/workers')
+        workers = reply.get('workers') if status == 200 and isinstance(reply, dict) else None
+        if not workers:
+            return {'stop': None, 'requirements': reqs}  # worker list unavailable: Coordinator matches at claim time
+        gaps = {}
+        for w in workers:
+            have = list(w.get('capabilities') or []) + [f'worker:{w.get("worker_key")}']
+            gaps[w['worker_key']] = [r for r in reqs if not registry.capability_satisfied(r, have)]
+        if any(not g for g in gaps.values()):
+            return {'stop': None, 'requirements': reqs}
+        pin = next((r for r in reqs if r.startswith('worker:')), None)
+        free = {k: [r for r in g if r != pin] for k, g in gaps.items()}
+        other = next((k for k, g in free.items() if not g), None)
+        if pin and other:
+            return {'stop': f'the pin {pin} prevents the remaining work ({", ".join(gaps.get(pin[7:]) or ["?"])} missing there)',
+                    'action': f'Change HQ-Worker {pin[7:]} to {other} (or drop the pin), then move the task to Ready.'}
+        key, miss = min(free.items(), key=lambda kv: len(kv[1]))
+        return {'stop': f'no registered worker offers all of: {", ".join(reqs)}',
+                'action': f'Restore {", ".join(miss)} on worker {key} (closest match; sudo scopes never satisfy full sudo), '
+                          'then move the task to Ready.'}
+
+    def assignment_view(self, aid):
+        status, view = self.hub_call('GET', f'/v1/assignments/{aid}')
+        if status != 200:
+            raise AdapterError(f'Coordinator assignment {aid}: HTTP {status}')
+        return view
+
+    def continue_assignment(self, aid, task=None, stories=()):
+        """Create the one linked continuation (`<key>-c<aid>`) with the predecessor's immutable brief.
+
+        Idempotent through Coordinator: once created it is the task's latest assignment, so the predecessor is never
+        synced again. Returns None, or the reason Coordinator refused it.
+        """
+        claim, _ = self.claimed_outcome(aid)
+        old = self.assignment_view(aid)['assignment']
+        route = self.__dict__.get('routes', {}).get(aid) or self.continuation_route(claim, aid)
+        if route['stop']:
+            return route['stop']
+        error = re.sub(r'[^a-z0-9]+', '-', str(claim.get('error') or '').lower()).strip('-')[:60]
+        verified, pending = self.trusted_delivery(aid, claim.get('pending') or [])
+        note = (f'Continuation of assignment {aid} after an incomplete run; same authorized scope. '
+                f'Underlying error: {error}. Treat Completed as verified: do not '
+                're-audit or re-diagnose it; execute the first Pending step now. Re-check only what that step needs or '
+                'what is stale or contradicted, and never repeat a commit, deployment or external write. '
+                'This is the only automatic continuation of this Ready move.\n'
+                f'Completed: {json.dumps(claim.get("completed") or [])[:4000]}\n'
+                + (f'Trusted delivery (wrapper evidence, not the agent claim): {verified}\n' if verified else '')
+                + f'Pending: {json.dumps(pending)[:4000]}')
+        brief = old['brief'].split(CONTINUATION_NOTE, 1)[0]
+        # Owner amendments made during the run travel with this one continuation (no extra budget, no reset).
+        delta = self.amendment_needed(task, stories, old['brief']) if task else None
+        brief = (self.amended_brief(old['brief'], delta, CONTINUATION_NOTE + note) if delta
+                 else (brief + CONTINUATION_NOTE + note).encode()[:32000].decode(errors='ignore'))
+        body = {'request_key': f'{old["request_key"]}-c{aid}', 'task_id': int(old['task_id']), 'brief': brief,
+                'providers': old['providers'], 'requirements': route['requirements'], 'access': old['access'],
+                'timeout_seconds': int(old['timeout_seconds']), 'previous_assignment_id': int(aid)}
+        self.actions.append({'action': 'continue', 'request_key': body['request_key'], 'error': error})
+        if self.dry_run:
+            return None
+        status, reply = self.hub_call('POST', '/v1/assignments', body)
+        if status not in (200, 201) and reply.get('error') != 'request_key_conflict':  # conflict: already created
+            return f'Coordinator refused the continuation ({reply.get("error", status)})'
+        return None
+
+    def trusted_delivery(self, aid, pending):
+        """(compact verified statement, pending minus items the wrapper's evidence verifiably covers)."""
+        _, contents = self.attempt_artifacts(aid)
+        ref = lambda name: f' (artifact {self.hub.url}/v1/artifacts/{contents[name][0]["id"]})' \
+            if name in contents and contents[name][0] else ''
+        facts, open_ = self.reconcile_pending(pending, contents)
+        return '; '.join(f + (ref('integration.json') if f.startswith('private main') else '') for f in facts), open_
+
+    @staticmethod
+    def reconcile_pending(pending, contents):
+        """(trusted facts, Pending items left open) from delivery.json / integration.json only.
+
+        Evidence counts when it is well-formed and error-free: a merged, remote-read-back main and deployments
+        that are deployed and not converging. Items are split on `;`, `,`, `and`, `then`, `+`; an item is covered
+        only if every clause explicitly matches integration into main, a named deploy, or deploy readback.
+        A revision must match the proof for that operation. Anything else (tests, acceptance, ambiguous items, other targets,
+        missing, malformed or conflicting proof) stays open.
+        """
+        pending = [str(p) for p in pending]
+        try:
+            merged = json.loads(contents['integration.json'][1])
+            delivery = json.loads(contents['delivery.json'][1]) if 'delivery.json' in contents else {}
+        except (KeyError, ValueError, TypeError):
+            return [], pending
+        if not isinstance(merged, dict) or not isinstance(delivery, dict) or merged.get('integration_error') \
+                or merged.get('push_error') or any(delivery.get(k) for k in ('git_error', 'push_error', 'read_only_violation')):
+            return [], pending
+        facts, done = [], {}
+        main = merged.get('main_sha') or ''
+        main_ok = merged.get('integrated') and merged.get('remote_main_verified') and _full_sha(main)
+        if main_ok:
+            facts.append(f'private main {main} remote readback OK')
+        deployments = merged.get('deployments') or []
+        if not isinstance(deployments, list) or any(not isinstance(d, dict) for d in deployments):
+            return [], pending
+        for d in deployments:
+            proof = d.get('deploy_proof')
+            sha = proof.get('deployed_sha') if isinstance(proof, dict) else None
+            name = d.get('name')
+            if (isinstance(name, str) and _full_sha(sha) and (not main_ok or sha == main)
+                    and d.get('deployed') is True and not d.get('converging') and not merged.get('deploy_error')):
+                done[name.lower()] = sha
+                facts.append(f'deployed+verified {name} {json.dumps(proof, sort_keys=True)[:200]}')
+            elif d.get('converging'):
+                facts.append(f'{d.get("name")} still converging (not verified)')
+
+        def covered(clause):
+            if match := MAIN_STEP.fullmatch(clause):
+                return bool(main_ok and main.startswith((match['sha'] or '').lower()))
+            if match := DEPLOY_STEP.fullmatch(clause):
+                revision = done.get(match['target'].lower())
+                return bool(revision and revision.startswith((match['sha'] or '').lower()))
+            if match := DEPLOY_READBACK.fullmatch(clause):
+                target = (match['target'] or '').lower()
+                names = [d.get('name') for d in deployments]
+                if target:
+                    names = [n for n in names if isinstance(n, str) and target in (n.lower(), n.lower().split('-')[0])]
+                return bool(names) and all(isinstance(n, str) and n.lower() in done
+                                           and done[n.lower()].startswith((match['sha'] or '').lower()) for n in names)
+            return False
+
+        def clauses(item):
+            previous_deploy = False
+            for part in re.split(r'\s*(?:;|,|\band\b|\bthen\b|\+)\s*', item.strip()):
+                if previous_deploy and not DEPLOY_STEP.fullmatch(part) and DEPLOY_STEP.fullmatch(f'deploy {part}'):
+                    part = f'deploy {part}'
+                previous_deploy = bool(DEPLOY_STEP.fullmatch(part))
+                yield part
+
+        return facts, [item for item in pending if not all(covered(c) for c in clauses(item))]
+
+    def completion_error(self, aid):
+        """Return the reason trusted delivery evidence cannot establish success, or None."""
+        from ..worker_outcome import parse_delivery
+
+        _, contents = self.attempt_artifacts(aid)
+        claim, review = self.claimed_outcome(aid)
+        if review:
+            return 'The agent requested an owner decision (HQ-Review).'
+        if claim.get('status') not in SUCCESS:
+            return 'A positive HQ-Outcome success claim is missing.'
+        try:
+            delivery = json.loads(contents['delivery.json'][1]) if 'delivery.json' in contents else {}
+            merged = json.loads(contents['integration.json'][1]) if 'integration.json' in contents else None
+            report = contents.get('report.md', (None, b''))[1].decode(errors='replace')
+            wanted = parse_delivery(report) or {'push': [], 'deploy': []}
+            pushes = wanted['push']
+            lines = [line.partition(':')[2] for line in report.splitlines() if line.startswith('HQ-Delivery:')]
+            if lines:
+                raw = json.loads(lines[-1])
+                if not isinstance(raw, dict) or not isinstance(raw.get('push', []), list) or len(raw.get('push', [])) != len(pushes):
+                    return 'Project push request is malformed.'
+            if delivery.get('read_only_violation'):
+                return 'Read-only access was violated.'
+            if delivery.get('git_error') or delivery.get('push_error') or (delivery.get('changed_files') and not delivery.get('committed')):
+                return 'Hub workspace capture or push failed.'
+            if delivery.get('committed'):
+                if not delivery.get('pushed') or not delivery.get('remote_verified'):
+                    return 'Hub branch push or remote readback is missing.'
+                if not merged or not merged.get('integrated') or not merged.get('remote_main_verified'):
+                    return 'Hub main integration or remote readback is missing.'
+            if merged:
+                if not delivery.get('committed') and not pushes and not merged.get('integrated'):
+                    return 'Hub integration evidence is missing.'
+                if any(merged.get(k) for k in ('integration_error', 'deploy_error', 'push_error')):
+                    return 'A trusted integration, deployment or project push failed.'
+                if merged.get('integrated') and not merged.get('remote_main_verified'):
+                    return 'Hub main remote readback is missing.'
+                deployments = merged.get('deployments') or []
+                required = list(set((merged.get('deploy_requested') or []) + wanted['deploy']))
+                if any(not (d.get('deployed') or d.get('converging')) for d in deployments) or any(
+                        not any(d.get('name') == name and (d.get('deployed') or d.get('converging'))
+                                for d in deployments) for name in required):
+                    return 'Required deployment evidence is missing or failed.'
+            elif pushes or wanted['deploy']:
+                return 'Trusted project push or deployment evidence is missing.'
+            records = (merged or {}).get('pushes') or []
+            if len(records) != len(pushes):
+                return 'Project push evidence is missing or unexpected.'
+            for spec, record in zip(pushes, records, strict=True):
+                target = (self.registry.get('repos') or {}).get(spec['repo']) or {}
+                if (spec['ref'] not in target.get('refs', []) or record.get('repo') != spec['repo']
+                        or record.get('ref') != spec['ref'] or not record.get('remote_verified')
+                        or record.get('requested_sha', record.get('sha')) != spec['sha']
+                        or not re.fullmatch(r'[0-9a-f]{40}', record.get('sha') or '')):
+                    return 'Project repository, ref, commit or remote readback does not match trusted push evidence.'
+        except (ValueError, TypeError, KeyError, AttributeError):
+            return 'Delivery evidence is malformed.'
+        return None
+
+    def completion_target(self, aid):
+        """Resolve a verified success to the configured project outcome."""
+        key = self.outcome_key()
+        return key if key and self.completion_error(aid) is None else None
+
+    def finish(self, task, aid, key):
+        """Complete before moving so a failed completion remains in a polled section."""
+        if key in ('done', 'to_settle'):
+            self.act('complete', task, {}, lambda: self.asana.complete(task))
+        self.act('move', task, {'to': self.names.get(key) or key, 'assignment': aid},
+                 lambda: self.asana.move(task, self.sections[key]))
+
+    def review(self, task, stories, aid, state, extra=()):
+        self.review_states[aid] = state
+        marker = f'[hq-a{aid}:review]'
+        if self.has_marker(stories, marker):
+            return
+        attempt, contents = self.attempt_artifacts(aid)
+        lines = [f'HQ assignment {aid}: {state}.', *extra]
+        if state == 'completed':
+            reason = self.completion_error(aid)
+            if reason:
+                lines.append(f'Completion verification: {reason}')
+        if attempt.get('attempt_id'):
+            lines.append(f'Attempt {attempt["attempt_id"]} on worker {attempt.get("worker")} with '
+                         f'{attempt.get("provider")}; exit code {attempt.get("exit_code")}; '
+                         f'report {attempt.get("report_id") or "none"}.')
+        if state == 'unknown':
+            lines.append('The outcome is unknown: reconcile it on Coordinator before moving this task back to Ready.')
+        if 'delivery.json' in contents:
+            try:
+                delivery = json.loads(contents['delivery.json'][1])
+            except ValueError:
+                delivery = {}
+            if delivery.get('committed'):
+                url = (f' https://github.com/{self.github_repo}/tree/{delivery["branch"]}'
+                       if self.github_repo and delivery.get('pushed') else '')
+                lines.append(f'Branch {delivery.get("branch")} at {str(delivery.get("head_commit"))[:12]} '
+                             f'({"pushed, remote readback " + ("OK" if delivery.get("remote_verified") else "MISMATCH or missing") if delivery.get("pushed") else "not pushed"}){url}; '
+                             f'changed: {", ".join(delivery.get("changed_files") or []) or "none"}. Unreviewed until merged.')
+            elif delivery:
+                lines.append('No repository changes.')
+            if delivery.get('pushed') and delivery.get('report_path') and self.github_repo:
+                lines.append(f'Canonical report: https://github.com/{self.github_repo}/blob/'
+                             f'{delivery["head_commit"]}/{delivery["report_path"]}; '
+                             f'commit {delivery["head_commit"]}; outcome {state}.')
+                lines.append(f'Machine result: https://github.com/{self.github_repo}/blob/'
+                             f'{delivery["head_commit"]}/{delivery["result_path"]}')
+            if delivery.get('read_only_violation'):
+                lines.append('Read-only run changed files: not committed; see changes.patch.')
+            code = delivery.get('worker_code') or {}
+            if code:
+                lines.append(f'Worker code {str(code.get("commit") or "no checkout")[:12]}, files {code.get("files_sha256")}.')
+        if contents:
+            # Artifacts stay on Coordinator (execution history); Asana carries this one comment, not one upload each.
+            lines.append('Artifacts on Coordinator (HQ token): ' + ', '.join(
+                f'{self.hub.url}/v1/artifacts/{meta["id"]} ({n}, sha256 {meta.get("sha256", "")[:12]})'
+                for n, (meta, _) in contents.items()) + '.')
+        if 'integration.json' in contents:
+            try:
+                merged = json.loads(contents['integration.json'][1])
+            except ValueError:
+                merged = {}
+            if merged.get('integrated'):
+                lines.append(f'Integrated into private main at {merged.get("main_sha")} (remote readback '
+                             f'{"OK" if merged.get("remote_main_verified") else "missing"}).')
+            for done in merged.get('deployments') or []:
+                if done.get('converging'):
+                    lines.append(f'Deployed {done.get("name")} by convergence (the target updates itself from main).')
+                    continue
+                lines.append(f'Deployed {done.get("name")}: {"OK" if done.get("deployed") else "FAILED"}; '
+                             f'{json.dumps(done.get("deploy_proof") or {}, sort_keys=True)[:600]}')
+        if 'result.json' in contents:
+            try:
+                from .. import resource
+                lines.append(resource.resource_line(json.loads(contents['result.json'][1]).get('metrics'),
+                                                    getattr(self.asana, 'stats', None)))
+            except (ValueError, AttributeError):
+                pass
+        report = contents.get('report.md', (None, b''))[1].decode(errors='replace').strip()
+        if report and state == 'completed':
+            lines += self.follow_ups(task, aid, report)
+            lines += self.planning_updates(task, aid, report)
+        if report:
+            lines += ['', report]
+        self.comment_once(task, stories, marker, '\n'.join(lines))

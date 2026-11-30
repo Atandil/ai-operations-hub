@@ -1,0 +1,20 @@
+{
+  "branch": "hq/a4-t4-attempt-4",
+  "base_commit": "1647a05468ac2c21c5e7f10bc91f697a9d467707",
+  "head_commit": "87b590d3ebad34bafc8acc7afd5d768254ef69c6",
+  "changed_files": [
+    "acceptance/f177aa8573de4561.md"
+  ],
+  "committed": true,
+  "pushed": true,
+  "push_error": null,
+  "read_only_violation": false,
+  "access": "workspace-write",
+  "worker_code": {
+    "commit": null,
+    "files_sha256": "d4597d37fa38",
+    "root_is_checkout": false
+  },
+  "remote_head": "87b590d3ebad34bafc8acc7afd5d768254ef69c6",
+  "remote_verified": true
+}

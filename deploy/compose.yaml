@@ -1,0 +1,42 @@
+# (Relative host paths resolve against this file; the default secrets directory is ../data/secrets from here.)
+# Reference coordinator + database for ONE operator. Run from the repository root:
+#   docker compose -f deploy/compose.yaml up -d --build
+# The database has no published port. The coordinator is published on 127.0.0.1 only and the router treats the
+# connection as HTTPS (HUB_ASSUME_HTTPS) so a local worker can talk to it: loopback evaluation, not an Internet
+# deployment. For anything reachable from a network put a TLS proxy in front (docs/SECURITY.md).
+name: ai-ops-hub
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: hub
+      POSTGRES_USER: hub_admin
+      POSTGRES_PASSWORD_FILE: /run/secrets/db_admin_password
+    secrets: [db_admin_password]
+    volumes: ["db-data:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U hub_admin -d hub"]
+      interval: 3s
+      retries: 20
+    restart: unless-stopped
+  init:
+    build: { context: .., dockerfile: deploy/Dockerfile }
+    command: ["sh", "-c", "HUB_DB_ADMIN_PASSWORD=$$(cat /run/secrets/db_admin_password) php deploy/init.php"]
+    user: "${HUB_UID:-1000}:${HUB_GID:-1000}"
+    environment: { HUB_DB_HOST: db, HUB_DB_NAME: hub, HUB_DB_ADMIN_USER: hub_admin, HUB_SECRETS_DIR: /secrets, HUB_WORKERS: "${HUB_WORKERS:-worker-1}" }
+    secrets: [db_admin_password]
+    volumes: ["${HUB_SECRETS_HOST_DIR:-../data/secrets}:/secrets"]
+    depends_on: { db: { condition: service_healthy } }
+    restart: "no"
+  coordinator:
+    build: { context: .., dockerfile: deploy/Dockerfile }
+    user: "${HUB_UID:-1000}:${HUB_GID:-1000}"
+    environment: { HUB_CONFIG: /secrets/config.json, HUB_ASSUME_HTTPS: "1", PHP_CLI_SERVER_WORKERS: "4" }
+    volumes: ["${HUB_SECRETS_HOST_DIR:-../data/secrets}:/secrets:ro"]
+    ports: ["127.0.0.1:8080:8080"]
+    depends_on: { init: { condition: service_completed_successfully } }
+    restart: unless-stopped
+secrets:
+  db_admin_password: { file: "${HUB_SECRETS_HOST_DIR:-../data/secrets}/db-admin-password" }
+volumes:
+  db-data: {}

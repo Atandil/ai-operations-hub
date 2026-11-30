@@ -1,0 +1,42 @@
+{
+  "workers": {
+    "worker-1": {
+      "providers": [
+        "claude",
+        "codex"
+      ],
+      "os": "linux"
+    },
+    "worker-2": {
+      "providers": [],
+      "os": "darwin",
+      "note": "Example of a registered host without AI providers."
+    }
+  },
+  "repos": {},
+  "executors": {
+    "claude": {
+      "kind": "ai",
+      "cost": "subscription",
+      "data": "provider"
+    },
+    "codex": {
+      "kind": "ai",
+      "cost": "subscription",
+      "data": "provider"
+    },
+    "python": {
+      "kind": "script",
+      "cost": "script",
+      "data": "local"
+    }
+  },
+  "jobs": {
+    "selftest.echo": {
+      "executor": "python",
+      "script": "aihub/jobs/selftest.py",
+      "requires": [],
+      "timeout_seconds": 60
+    }
+  }
+}
