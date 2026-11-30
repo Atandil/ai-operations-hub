@@ -51,7 +51,7 @@ python3 -m aihub.worker_client --url https://hub.example.org --token-file /etc/a
 
 `--check` prints local readiness (CLI versions, login state, repo) with no network use. One invocation is one poll
 cycle; run it from a timer (`deploy/systemd/`). Opt-in switches: `--agent-shell` (let Claude run shell commands),
-`--deploy-hook NAME=PATH`, `--github-token-file`, `--openrouter-key-file`, `--advertise-ssh-config`,
+`--deploy-hook NAME=PATH`, `--github-token-file`, `--advertise-ssh-config`,
 `--allow-loopback-http` (loopback only). Install the agent CLI and log in **as the worker user** first; Hub never
 copies or reads CLI credentials.
 

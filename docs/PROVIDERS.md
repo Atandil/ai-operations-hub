@@ -6,8 +6,7 @@ Workers run an authenticated agent CLI in a Git worktree. Claude Code and Codex 
 | --- | --- |
 | **Claude Code** | Runs `claude -p … --output-format json`; requires a claude.ai subscription login (`claude auth status` reports `claude.ai` or `oauth_token`). A real-agent public example is [recorded here](EXAMPLE.md). |
 | **Codex** | Runs `codex exec -s workspace-write …`; requires a ChatGPT login. |
-| **Direct OpenRouter access** | The optional `--openrouter-key-file` advertises `api:openrouter` and exposes `OPENROUTER_API_KEY` to the agent. The Hub does not route the agent's model traffic itself. |
-| **Recovery Advisor** | Disabled by default. Before a task is parked, a bounded model call through an operator-provided webhook relay can propose a recovery attempt; the advice is validated and does not execute work itself. Configure `recovery_advisor.url` and `token_file`; a `copilot_cmd` helper is optional. Neither relay nor helper is included. This route is separate from direct worker access to OpenRouter. |
+| **Recovery Advisor** | Disabled by default. Before a task is parked, a bounded model call through an operator-provided webhook relay can propose a recovery attempt; the advice is validated and does not execute work itself. Configure `recovery_advisor.url` and `token_file`; a `copilot_cmd` helper is optional. Neither relay nor helper is included. |
 
 Agent API-key billing is deliberately blocked: variables such as `ANTHROPIC_API_KEY` and `OPENAI_API_KEY` are removed from the agent environment and preflight rejects API-key logins. Provider software and credentials are not distributed with the Hub; check your subscription's terms for automated use.
 
