@@ -1,0 +1,34 @@
+# Security model
+
+Scope: one operator, one Asana project, trusted agents working on repositories the operator owns. It is **not**
+a multi-tenant or hostile-agent sandbox.
+
+## Trust boundaries
+
+| Boundary | Control |
+| --- | --- |
+| Who may start work | Only a Ready move by `owner_gid`, after `since`. Seeing a task in Ready authorises nothing. |
+| What an attempt may do | The immutable brief; `HQ-Access`; the worker's own permission mode. Labels such as `HQ-Requires` route work, they are not permissions. |
+| Credentials | Separate secrets: Asana token (adapter host only), HQ token (adapter/operator), one token per worker, database admin (init only), database runtime role. The agent never receives the coordinator, Asana or database credentials. |
+| Database | Runtime role `hub_runtime`: no superuser, no DDL, no DELETE, cannot create objects in `public`; explicit column-level UPDATE grants; `statement_timeout`. Migrations are checksum-protected. |
+| Transport | The API rejects non-HTTPS requests; clients refuse `http://` except `--allow-loopback-http` for 127.0.0.1. Tokens are matched by SHA-256 with constant-time comparison. |
+| Worker | No inbound port. Fencing token on heartbeat, upload and delivery; self-fencing kills the agent when the lease is lost. Agent environment is filtered. Bash for the agent is off unless `--agent-shell`. |
+| Delivery | Performed by the worker process, not the agent; the branch is read back; pushes only from the configured clone with a repository-scoped deploy key. Deploy hooks exist only if the operator installs them by name. |
+| Disclosure | The worker advertises observed capabilities only; SSH config aliases are advertised only with `--advertise-ssh-config`. |
+
+## Operator checklist
+
+1. Put TLS in front of the coordinator before exposing it beyond loopback; remove `HUB_ASSUME_HTTPS`.
+2. Keep `data/secrets` (or `/etc/ai-ops-hub`) at 0700/0600; back it up separately from the database.
+3. Run the worker as an unprivileged user on a host you accept the agent working on; use a deploy key limited to the
+   target repository. Same-host operation is **not** isolation from a malicious operator.
+4. Use a dedicated Asana project and a personal access token with the minimum workspace.
+5. Rotate: `php api/bin/token.php rotate`; delete and re-run init for a worker token (`worker-token-<id>` file);
+   revoke a leaked Asana token in Asana.
+6. Never commit `config/people.json`, `config/adapter.json`, or anything under `data/` (git-ignored).
+
+## Known gaps
+
+No rate limiting on the API; PHP's built-in server in the reference container is single-purpose and not hardened;
+`--agent-shell` and `HQ-Integrate` widen what an agent can influence; the Recovery Advisor sends case text to a
+relay you configure. See [Limitations](LIMITATIONS.md).

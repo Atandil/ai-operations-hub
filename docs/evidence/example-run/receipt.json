@@ -1,0 +1,197 @@
+{
+  "schema_version": 1,
+  "task_reference": "acceptance",
+  "nonce": "f177aa8573de4561",
+  "expected_file": "acceptance/f177aa8573de4561.md",
+  "provider": "claude",
+  "task_id": "4",
+  "assignment_id": "4",
+  "assignment_state": "completed",
+  "attempts": [
+    {
+      "attempt_id": "4",
+      "worker": "worker-1",
+      "provider": "claude",
+      "status": "completed",
+      "started_at": "2026-11-30 14:27:59.171645+00",
+      "finished_at": "2026-11-30 14:28:06.099985+00",
+      "exit_code": "0",
+      "result_summary": "I created `acceptance/f177aa8573de4561.md`. It contains the single line `Hub worker acceptance f177aa8573de4561`. `git status` shows no other changes.\n\n`AGENTS.md` doesn't exist in this repo, so I couldn't follow it. The `acceptance/` directory didn't exist either, so I created it. I didn't commit anything.\n\nHQ-Outcome: {\"status\":\"success\"}",
+      "error_summary": null,
+      "report_id": "HUB-T4-A4"
+    }
+  ],
+  "worker": "worker-1",
+  "artifacts": [
+    {
+      "id": "22",
+      "name": "report.md",
+      "sha256": "78dc507e69d334afbc2ce1cfdfc660410f3df8edd3812ab81015e5257a26cd84",
+      "bytes": "342"
+    },
+    {
+      "id": "23",
+      "name": "output.log",
+      "sha256": "5c3ceb7797423950ba48a2b55d59f4e2c87d8d4c4cf2d7d12844851bf0a848e4",
+      "bytes": "2160"
+    },
+    {
+      "id": "24",
+      "name": "validation.json",
+      "sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+      "bytes": "2"
+    },
+    {
+      "id": "25",
+      "name": "changes.patch",
+      "sha256": "8d69ed34671fbc77da37a07df8381b9bcda1895e84334d3d0a7a6ed87fa2313a",
+      "bytes": "226"
+    },
+    {
+      "id": "26",
+      "name": "delivery.json",
+      "sha256": "a0a1b22ae9d286a54b5ec0b5d3b6ed5f10fd2fc3dd17cbf9dd34a3a4065a7c33",
+      "bytes": "543"
+    },
+    {
+      "id": "27",
+      "name": "integration.json",
+      "sha256": "3ba7e6a42df4aa0cd2980599f0b8614edd32d76122e744488ff2b6d6b51d75f2",
+      "bytes": "341"
+    },
+    {
+      "id": "28",
+      "name": "result.json",
+      "sha256": "5fc298ef146fd970ae498439033aadb8e11602d77b13fd06acd4a06129bf4490",
+      "bytes": "769"
+    }
+  ],
+  "delivery": {
+    "branch": "hq/a4-t4-attempt-4",
+    "base_commit": "42b57e44117a78433f52d07ed387ba64d8bb3625",
+    "head_commit": "284806708d0753fb06221a1fea36906a2de1269a",
+    "changed_files": [
+      "acceptance/f177aa8573de4561.md"
+    ],
+    "committed": true,
+    "pushed": true,
+    "push_error": null,
+    "read_only_violation": false,
+    "access": "workspace-write",
+    "worker_code": {
+      "commit": null,
+      "files_sha256": "d4597d37fa38",
+      "root_is_checkout": false
+    },
+    "remote_head": "284806708d0753fb06221a1fea36906a2de1269a",
+    "remote_verified": true
+  },
+  "checks": [
+    {
+      "name": "create native task",
+      "result": "passed",
+      "evidence": "201"
+    },
+    {
+      "name": "create write-capable assignment",
+      "result": "passed",
+      "evidence": "201"
+    },
+    {
+      "name": "assignment completed",
+      "result": "passed",
+      "evidence": "completed"
+    },
+    {
+      "name": "exactly one attempt",
+      "result": "passed",
+      "evidence": "1"
+    },
+    {
+      "name": "executed by requested provider",
+      "result": "passed",
+      "evidence": "claude"
+    },
+    {
+      "name": "executed by a registered worker",
+      "result": "passed",
+      "evidence": "worker-1"
+    },
+    {
+      "name": "artifact report.md digest",
+      "result": "passed",
+      "evidence": "78dc507e69d334afbc2ce1cfdfc660410f3df8edd3812ab81015e5257a26cd84"
+    },
+    {
+      "name": "artifact output.log digest",
+      "result": "passed",
+      "evidence": "5c3ceb7797423950ba48a2b55d59f4e2c87d8d4c4cf2d7d12844851bf0a848e4"
+    },
+    {
+      "name": "artifact validation.json digest",
+      "result": "passed",
+      "evidence": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+    },
+    {
+      "name": "artifact changes.patch digest",
+      "result": "passed",
+      "evidence": "8d69ed34671fbc77da37a07df8381b9bcda1895e84334d3d0a7a6ed87fa2313a"
+    },
+    {
+      "name": "artifact delivery.json digest",
+      "result": "passed",
+      "evidence": "a0a1b22ae9d286a54b5ec0b5d3b6ed5f10fd2fc3dd17cbf9dd34a3a4065a7c33"
+    },
+    {
+      "name": "artifact integration.json digest",
+      "result": "passed",
+      "evidence": "3ba7e6a42df4aa0cd2980599f0b8614edd32d76122e744488ff2b6d6b51d75f2"
+    },
+    {
+      "name": "artifact result.json digest",
+      "result": "passed",
+      "evidence": "5fc298ef146fd970ae498439033aadb8e11602d77b13fd06acd4a06129bf4490"
+    },
+    {
+      "name": "full report retrieved",
+      "result": "passed",
+      "evidence": "342 chars"
+    },
+    {
+      "name": "report mentions nonce",
+      "result": "passed",
+      "evidence": ""
+    },
+    {
+      "name": "agent ran its checks without permission denials",
+      "result": "passed",
+      "evidence": "[]"
+    },
+    {
+      "name": "change set contains expected line",
+      "result": "passed",
+      "evidence": ""
+    },
+    {
+      "name": "only expected content and canonical evidence changed",
+      "result": "passed",
+      "evidence": "['acceptance/f177aa8573de4561.md']"
+    },
+    {
+      "name": "task branch committed and pushed",
+      "result": "passed",
+      "evidence": "None"
+    },
+    {
+      "name": "stored report envelope references full artifacts",
+      "result": "passed",
+      "evidence": "HUB-T4-A4"
+    },
+    {
+      "name": "pushed branch readable on remote at reported commit",
+      "result": "passed",
+      "evidence": "284806708d0753fb06221a1fea36906a2de1269a"
+    }
+  ],
+  "passed": true
+}

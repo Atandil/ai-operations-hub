@@ -1,0 +1,31 @@
+{
+  "task_id": "4",
+  "assignment_id": "4",
+  "attempt_id": "4",
+  "outcome": "completed",
+  "exit_code": 0,
+  "error": null,
+  "required_files": [],
+  "branch": "hq/a4-t4-attempt-4",
+  "brief_sha256": "e48e9a53cfb491816f7c890a1524e34e56a9ece65bba4b08492c390b964fab1c",
+  "worker_code": {
+    "commit": null,
+    "files_sha256": "d4597d37fa38",
+    "root_is_checkout": false
+  },
+  "metrics": {
+    "wall_seconds": 6.7,
+    "prompt_bytes": 1954,
+    "input_tokens": 6,
+    "output_tokens": 329,
+    "cache_creation_input_tokens": 22787,
+    "cache_read_input_tokens": 71089,
+    "num_turns": 3,
+    "duration_ms": 4973,
+    "total_cost_usd": 0.1015589,
+    "agent_seconds": 6.4,
+    "admin_pre_seconds": 0.2,
+    "admin_post_seconds": 0.1,
+    "brief_bytes": 221
+  }
+}

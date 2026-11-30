@@ -1,0 +1,276 @@
+{
+  "type": "object",
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "enum": [
+        1
+      ]
+    },
+    "task_id": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9223372036854775807
+    },
+    "attempt_id": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9223372036854775807
+    },
+    "status": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 40,
+      "enum": [
+        "completed",
+        "failed",
+        "unknown"
+      ]
+    },
+    "worker": {
+      "type": "object",
+      "properties": {
+        "provider": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "pattern": "[A-Za-z0-9_-]+"
+        },
+        "reference": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1,
+          "maxLength": 200,
+          "pattern": "(local|codex-thread|claude-session|chatgpt-conversation)://[A-Za-z0-9/_-]{1,160}"
+        }
+      },
+      "required": [
+        "provider",
+        "reference"
+      ],
+      "additionalProperties": false
+    },
+    "provenance": {
+      "type": "object",
+      "properties": {
+        "source": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "source_reference": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1,
+          "maxLength": 200,
+          "pattern": "(local|codex-thread|claude-session|chatgpt-conversation)://[A-Za-z0-9/_-]{1,160}"
+        },
+        "prompt_sha256": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "[a-f0-9]{64}"
+        },
+        "claim_origin": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40,
+          "enum": [
+            "worker-reported",
+            "operator-reported",
+            "dispatcher-observed"
+          ]
+        }
+      },
+      "required": [
+        "source",
+        "source_reference",
+        "prompt_sha256",
+        "claim_origin"
+      ],
+      "additionalProperties": false
+    },
+    "started_at": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 40,
+      "format": "date-time"
+    },
+    "finished_at": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 40,
+      "format": "date-time"
+    },
+    "reported_at": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 40,
+      "format": "date-time"
+    },
+    "summary": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4000
+    },
+    "artifacts": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "reference": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 300
+          },
+          "sha256": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "pattern": "[a-f0-9]{64}"
+          },
+          "description": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 300
+          }
+        },
+        "required": [
+          "reference",
+          "sha256",
+          "description"
+        ],
+        "additionalProperties": false
+      },
+      "maxItems": 20
+    },
+    "errors": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 1000
+      },
+      "maxItems": 20
+    },
+    "verification": {
+      "type": "object",
+      "properties": {
+        "state": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40,
+          "enum": [
+            "not_verified",
+            "passed",
+            "failed"
+          ]
+        },
+        "checks": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 120
+              },
+              "outcome": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 40,
+                "enum": [
+                  "passed",
+                  "failed",
+                  "not_run"
+                ]
+              },
+              "evidence": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 300
+              }
+            },
+            "required": [
+              "name",
+              "outcome",
+              "evidence"
+            ],
+            "additionalProperties": false
+          },
+          "maxItems": 20
+        }
+      },
+      "required": [
+        "state",
+        "checks"
+      ],
+      "additionalProperties": false
+    },
+    "acceptance": {
+      "type": "object",
+      "properties": {
+        "state": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40,
+          "enum": [
+            "not_reviewed",
+            "accepted",
+            "rejected"
+          ]
+        },
+        "evidence": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 300
+          },
+          "maxItems": 20
+        }
+      },
+      "required": [
+        "state",
+        "evidence"
+      ],
+      "additionalProperties": false
+    },
+    "data_classification": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 40,
+      "enum": [
+        "public",
+        "internal",
+        "private",
+        "restricted"
+      ]
+    }
+  },
+  "required": [
+    "schema_version",
+    "task_id",
+    "attempt_id",
+    "status",
+    "worker",
+    "provenance",
+    "started_at",
+    "finished_at",
+    "reported_at",
+    "summary",
+    "artifacts",
+    "errors",
+    "verification",
+    "acceptance",
+    "data_classification"
+  ],
+  "additionalProperties": false,
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Hub worker report v1"
+}

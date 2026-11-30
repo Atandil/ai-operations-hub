@@ -1,0 +1,13 @@
+{
+  "branch": "hq/a4-t4-attempt-4",
+  "head_commit": "284806708d0753fb06221a1fea36906a2de1269a",
+  "integrated": true,
+  "deployed": false,
+  "deploy_requested": [],
+  "main_sha": "0d9c787e44766b9a47206873fd13ce4c03c71463",
+  "idempotent": false,
+  "remote_main_verified": true,
+  "main_ts": 1796048885,
+  "deployments": [],
+  "pushes": []
+}

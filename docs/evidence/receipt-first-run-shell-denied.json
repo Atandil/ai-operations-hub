@@ -1,0 +1,197 @@
+{
+  "schema_version": 1,
+  "task_reference": "acceptance",
+  "nonce": "af7b8fdad292447f",
+  "expected_file": "acceptance/af7b8fdad292447f.md",
+  "provider": "claude",
+  "task_id": "2",
+  "assignment_id": "2",
+  "assignment_state": "completed",
+  "attempts": [
+    {
+      "attempt_id": "2",
+      "worker": "worker-1",
+      "provider": "claude",
+      "status": "completed",
+      "started_at": "2026-11-30 14:27:13.53935+00",
+      "finished_at": "2026-11-30 14:27:25.431493+00",
+      "exit_code": "0",
+      "result_summary": "`test -s` returned no output, which means exit status 0. I didn't print the status separately, because the compound command that would have done it was blocked.\n\nI created `acceptance/af7b8fdad292447f.md` with the single line `Hub worker acceptance af7b8fdad292447f`. I also created the `acceptance/` directory, which didn't exist. I changed nothing else.\n\nThe repo has no `AGENTS.md`, so I worked from the task text alone.\n\nHQ-Outcome: {\"status\":\"success\"}",
+      "error_summary": null,
+      "report_id": "HUB-T2-A2"
+    }
+  ],
+  "worker": "worker-1",
+  "artifacts": [
+    {
+      "id": "8",
+      "name": "report.md",
+      "sha256": "6d62698ab3f9844df3f5ddd5d8d0569eb524042546b203b5b475e9423ac58cee",
+      "bytes": "457"
+    },
+    {
+      "id": "9",
+      "name": "output.log",
+      "sha256": "4e02ff3e9c4dab925bade1683e6c04a09f3e2376c9c2e11ee8cd49b51a0aed9e",
+      "bytes": "2611"
+    },
+    {
+      "id": "10",
+      "name": "validation.json",
+      "sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+      "bytes": "2"
+    },
+    {
+      "id": "11",
+      "name": "changes.patch",
+      "sha256": "728b1858043fdcce994f5ad87731355e997d97f69e5e9251080dcb8c9570790e",
+      "bytes": "226"
+    },
+    {
+      "id": "12",
+      "name": "delivery.json",
+      "sha256": "abd950815195a3c0f3b0697de887d62499f6f77528c3f8f5921e31d93f4796b6",
+      "bytes": "543"
+    },
+    {
+      "id": "13",
+      "name": "integration.json",
+      "sha256": "322b4b365f0714c59928c3d2ece5b3716a408bccd6b51fdedfde3125e0445385",
+      "bytes": "341"
+    },
+    {
+      "id": "14",
+      "name": "result.json",
+      "sha256": "dbd2b6273366a24aa2f0dd1e60a207b7ccb06ec886b4ac87c8339665cd1c8498",
+      "bytes": "783"
+    }
+  ],
+  "delivery": {
+    "branch": "hq/a2-t2-attempt-2",
+    "base_commit": "a72846d2ccce9bf8140491d0a8e5f5b0148ce118",
+    "head_commit": "91d4d37fde2c965fac1e56c8fe026602913cb91b",
+    "changed_files": [
+      "acceptance/af7b8fdad292447f.md"
+    ],
+    "committed": true,
+    "pushed": true,
+    "push_error": null,
+    "read_only_violation": false,
+    "access": "workspace-write",
+    "worker_code": {
+      "commit": null,
+      "files_sha256": "d4597d37fa38",
+      "root_is_checkout": false
+    },
+    "remote_head": "91d4d37fde2c965fac1e56c8fe026602913cb91b",
+    "remote_verified": true
+  },
+  "checks": [
+    {
+      "name": "create native task",
+      "result": "passed",
+      "evidence": "201"
+    },
+    {
+      "name": "create write-capable assignment",
+      "result": "passed",
+      "evidence": "201"
+    },
+    {
+      "name": "assignment completed",
+      "result": "passed",
+      "evidence": "completed"
+    },
+    {
+      "name": "exactly one attempt",
+      "result": "passed",
+      "evidence": "1"
+    },
+    {
+      "name": "executed by requested provider",
+      "result": "passed",
+      "evidence": "claude"
+    },
+    {
+      "name": "executed by a registered worker",
+      "result": "passed",
+      "evidence": "worker-1"
+    },
+    {
+      "name": "artifact report.md digest",
+      "result": "passed",
+      "evidence": "6d62698ab3f9844df3f5ddd5d8d0569eb524042546b203b5b475e9423ac58cee"
+    },
+    {
+      "name": "artifact output.log digest",
+      "result": "passed",
+      "evidence": "4e02ff3e9c4dab925bade1683e6c04a09f3e2376c9c2e11ee8cd49b51a0aed9e"
+    },
+    {
+      "name": "artifact validation.json digest",
+      "result": "passed",
+      "evidence": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+    },
+    {
+      "name": "artifact changes.patch digest",
+      "result": "passed",
+      "evidence": "728b1858043fdcce994f5ad87731355e997d97f69e5e9251080dcb8c9570790e"
+    },
+    {
+      "name": "artifact delivery.json digest",
+      "result": "passed",
+      "evidence": "abd950815195a3c0f3b0697de887d62499f6f77528c3f8f5921e31d93f4796b6"
+    },
+    {
+      "name": "artifact integration.json digest",
+      "result": "passed",
+      "evidence": "322b4b365f0714c59928c3d2ece5b3716a408bccd6b51fdedfde3125e0445385"
+    },
+    {
+      "name": "artifact result.json digest",
+      "result": "passed",
+      "evidence": "dbd2b6273366a24aa2f0dd1e60a207b7ccb06ec886b4ac87c8339665cd1c8498"
+    },
+    {
+      "name": "full report retrieved",
+      "result": "passed",
+      "evidence": "457 chars"
+    },
+    {
+      "name": "report mentions nonce",
+      "result": "passed",
+      "evidence": ""
+    },
+    {
+      "name": "agent ran its checks without permission denials",
+      "result": "failed",
+      "evidence": "['mkdir -p acceptance && echo \\'Hub worker acceptance af7b8fdad292447f\\' > acceptance/af7b8fdad292447f.md && test -s acceptance/af7b8fdad292447f.md; echo \"exit=$?\"; cat acceptance/af7b8fdad292447f.md; git status --short']"
+    },
+    {
+      "name": "change set contains expected line",
+      "result": "passed",
+      "evidence": ""
+    },
+    {
+      "name": "only expected content and canonical evidence changed",
+      "result": "passed",
+      "evidence": "['acceptance/af7b8fdad292447f.md']"
+    },
+    {
+      "name": "task branch committed and pushed",
+      "result": "passed",
+      "evidence": "None"
+    },
+    {
+      "name": "stored report envelope references full artifacts",
+      "result": "passed",
+      "evidence": "HUB-T2-A2"
+    },
+    {
+      "name": "pushed branch readable on remote at reported commit",
+      "result": "passed",
+      "evidence": "91d4d37fde2c965fac1e56c8fe026602913cb91b"
+    }
+  ],
+  "passed": false
+}

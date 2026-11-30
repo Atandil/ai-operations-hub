@@ -1,0 +1,14 @@
+[Unit]
+Description=AI Ops Hub: one Asana adapter poll cycle
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=hub-adapter
+WorkingDirectory=/opt/ai-ops-hub
+ExecStart=/usr/bin/python3 -m aihub.asana_adapter --config /etc/ai-ops-hub/adapter.json
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/ai-ops-hub
