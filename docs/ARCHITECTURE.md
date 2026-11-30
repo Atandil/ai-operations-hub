@@ -10,6 +10,12 @@
 | Scheduler | `aihub/scheduler*.py` | Optional cadence engine: owner-approved definitions in an Asana *Scheduler* section create bounded work through the same Ready path. SQLite ledger for occurrences. |
 | Recovery Advisor | `aihub/asana/advisor.py` | Optional, off by default. One bounded model call may propose a recovery attempt before a task is parked; advice is untrusted and validated. |
 
+## Broader operational architecture
+
+The creator’s installation combines the portable Hub with n8n workflows for service integrations and repeatable automation. Scheduled processes coordinate routine work; n8n connects calendar and mail-triage services and delivers Telegram notifications. Deterministic filtering and scheduling sit alongside AI-assisted classification and coding, leaving models for work that benefits from judgement. The Hub’s optional Scheduler is a separate cadence engine, not an n8n dependency.
+
+Recovery Advisor uses a distinct model relay: the operational installation prefers a Copilot helper and falls back through an n8n webhook to an OpenRouter free model. Advice is validated before any bounded recovery is queued. Separately, a worker can be configured for direct OpenRouter access; the private installation also has a bounded extraction job with an allow-list, budget reserve and output validation. These workflows and that job are operational integrations outside this distribution; the public core supplies the optional advisor interface and worker capability. See [Providers](PROVIDERS.md) for configuration boundaries.
+
 ## Lifecycle of one task
 
 1. The configured Asana user moves a task into **Ready**. The adapter sees a `section_changed` story created after
