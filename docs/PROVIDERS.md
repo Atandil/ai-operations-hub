@@ -1,13 +1,19 @@
 # Providers and prerequisites
 
+## Minimal setup
+
+One provider is enough. Start a worker with a single `--provider claude` (or `codex`), leave `recovery_advisor` unset, and do not install n8n,
+OpenRouter, Groq or Copilot. `HQ-Agent: auto` is satisfied by whichever provider the worker offers. Everything below is optional and each row states what happens when it is absent.
+
 Workers run an authenticated agent CLI in a Git worktree. Claude Code and Codex are used in the creator's original installation. Public-distribution coverage is summarised in the [README](../README.md#validation-and-integrations).
 
 | Integration | Configuration and behaviour |
 | --- | --- |
 | **Claude Code** | Runs `claude -p … --output-format json`; requires a claude.ai subscription login (`claude auth status` reports `claude.ai` or `oauth_token`). A real-agent public example is [recorded here](EXAMPLE.md). |
 | **Codex** | Runs `codex exec -s workspace-write …`; requires a ChatGPT login. |
-| **OpenRouter** | Supports model choice and cost-aware routing in the broader installation. An optional `--openrouter-key-file` gives a worker the `api:openrouter` capability and makes the key available to its agents. The private installation also uses a bounded direct extraction job with an allow-listed model, budget reserve and validated output; that job is not included in this distribution. |
-| **Recovery Advisor** | Disabled by default. Before a task is parked, a bounded model call through an operator-provided webhook relay can propose a recovery attempt; the advice is validated and does not execute work itself. Configure `recovery_advisor.url` and `token_file`; a `copilot_cmd` helper is optional. In the creator’s installation, a Copilot helper is preferred and an n8n relay provides an OpenRouter free-model fallback. This relay is distinct from direct worker access. Neither relay nor helper is included. |
+| **OpenRouter** | Optional. A worker started with `--openrouter-key-file` gets the `api:openrouter` capability and the key in its agents' environment; without it, nothing changes. The private installation's bounded extraction job (allow-list, budget reserve, validated output) is not included. |
+| **Recovery Advisor** | Optional, off by default (see [Configuration](CONFIGURATION.md#recovery-advisor-optional)). Before a task is parked, one bounded call through your own webhook relay (`url`, `token_file`) or local helper (`copilot_cmd`) may diagnose it, propose a metadata repair, or advise a bounded recovery attempt. Replies are untrusted, schema-validated and need verbatim evidence. When disabled, unconfigured or failing, the task is parked or continued exactly as without it; deterministic metadata repair and continuation still work. No relay or helper is distributed; the creator's installation uses a Copilot helper with an n8n-to-OpenRouter fallback. |
+| **n8n and Telegram** | Not part of this distribution and not required. They belong to the creator's broader installation. |
 
 Agent API-key billing is deliberately blocked: variables such as `ANTHROPIC_API_KEY` and `OPENAI_API_KEY` are removed from the agent environment and preflight rejects API-key logins. Provider software and credentials are not distributed with the Hub; check your subscription's terms for automated use.
 

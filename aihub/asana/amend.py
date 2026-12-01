@@ -10,7 +10,7 @@ import hashlib
 import json
 import re
 
-from .common import AdapterError, GATE_KEYS, ROUTING_KEYS, directive_lines, parse_time
+from .common import AdapterError, ConfigError, GATE_KEYS, ROUTING_KEYS, directive_lines, parse_time
 from .completion import CONTINUATION_NOTE
 
 AMEND_NOTE = '\n\n--- HQ owner amendment ---\n'
@@ -60,11 +60,11 @@ class AmendMixin:
             return None
         comments.sort()
         boundary = max([at for at, _ in comments], default=parse_time(baseline_text) if baseline_text else None)
-        # A new gate or routing directive keeps its existing enforcement path: it needs a fresh Ready move.
-        held = [line for line in directive_lines(notes) if changed and line.partition(':')[0] in GATE_KEYS + ROUTING_KEYS
-                and line.strip() not in brief]
+        prior = brief.split(CONTINUATION_NOTE, 1)[0].split(AMEND_NOTE)[-1]
+        relevant = lambda text: {line.strip() for line in directive_lines(text) if line.partition(':')[0] in GATE_KEYS + ROUTING_KEYS}
+        directives_changed = changed and relevant(notes) != relevant(prior)
         return {'description': notes if changed else None, 'current_description': notes,
-                'comments': comments, 'boundary': boundary, 'held': held}
+                'comments': comments, 'boundary': boundary, 'directives_changed': directives_changed}
 
     @staticmethod
     def amendment_block(delta):
@@ -93,12 +93,31 @@ class AmendMixin:
         return base + block
 
     def amendment_needed(self, task, stories, brief):
-        """The delta to apply, or None (unchanged, or only held directive changes: those need a fresh Ready move)."""
-        delta = self.amendments(task, stories, brief)
-        if delta and delta['held']:
-            self.actions.append({'action': 'amendment-held', 'task': task, 'directives': delta['held']})
+        """Return current owner scope changes, including routing and gate changes."""
+        return self.amendments(task, stories, brief)
+
+    def amendment_route(self, task, stories, delta):
+        """Re-evaluate current directives before replacing or continuing work; wait without closing on a gate."""
+        info = self.asana.task(task, fresh=True)
+        try:
+            gates = self.gates(info)
+            route = self.routing(info, gates)
+            pending = self.gate_status(task, stories, gates)
+            if self.dependency_sources(info) is None:
+                pending.append('prerequisite results')
+            not_before, _ = self.not_before(info)
+            if not_before and parse_time(not_before) > self.now():
+                pending.append(f'time: not before {not_before}')
+        except ConfigError as error:
+            pending = [f'invalid task metadata: {error}']
+            route = None
+        if pending:
+            self.actions.append({'action': 'amendment-wait', 'task': task, 'pending': pending})
+            digest = hashlib.sha256('\n'.join(pending).encode()).hexdigest()[:12]
+            self.comment_once(task, stories, f'[hq-amendment-wait:{digest}]',
+                              'Owner amendment retained; waiting before further work or closure: ' + '; '.join(pending))
             return None
-        return delta
+        return route
 
     def linked_assignment(self, old, body_extra, brief, aid):
         """Create `<key>-w<aid>` from `old`'s route; idempotent through Coordinator. Returns None or the refusal reason."""
@@ -129,7 +148,11 @@ class AmendMixin:
                 'explicit stop.\n'
                 f'Completed: {json.dumps(claim.get("completed") or [])[:4000]}\n'
                 + (f'Trusted delivery (wrapper evidence, not the agent claim): {verified}\n' if verified else ''))
-        reason = self.linked_assignment(old, {}, self.amended_brief(old['brief'], delta, tail), aid)
+        route = self.amendment_route(task, stories, delta)
+        if route is None:
+            return True
+        extra = ({k: route[k] for k in ('providers', 'requirements', 'access')} if delta['directives_changed'] else {})
+        reason = self.linked_assignment(old, extra, self.amended_brief(old['brief'], delta, tail), aid)
         if reason:
             raise AdapterError(reason)
         return True
@@ -161,10 +184,16 @@ class AmendMixin:
         status, reply = self.hub_call('POST', f'/v1/assignments/{aid}/cancel', {})
         if status != 200 or reply.get('state') != 'cancelled':
             return False  # leased meanwhile: it runs as started; the amendment is handled at its boundary
-        self.finish_replacement(old, extra, replacement, aid)
+        self.finish_replacement(old, extra, replacement, aid, task, stories, delta)
         return True
 
-    def finish_replacement(self, old, extra, brief, aid):
+    def finish_replacement(self, old, extra, brief, aid, task, stories, delta):
+        route = self.amendment_route(task, stories, delta)
+        if route is None:
+            return
+        if delta and delta['directives_changed']:
+            extra.update(providers=route['providers'], requirements=route['requirements'], access=route['access'])
+            extra.pop('not_before', None)
         reason = self.linked_assignment(old, extra, brief, aid)
         if reason:
             raise AdapterError(reason)
@@ -182,6 +211,6 @@ class AmendMixin:
                 extra['not_before'] = parse_time(str(old['not_before']).replace(' ', 'T')).isoformat()
             except ValueError:
                 return False
-        self.finish_replacement(old, extra, self.amended_brief(old['brief'], delta) if delta else old['brief'], aid)
+        self.finish_replacement(old, extra, self.amended_brief(old['brief'], delta) if delta else old['brief'], aid, task, stories, delta)
         return True
 

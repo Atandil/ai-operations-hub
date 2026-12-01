@@ -139,20 +139,61 @@ class AmendmentTests(unittest.TestCase):
         self.assertEqual(self.posts, [])
         self.asana.move.assert_called_once_with('t', 'd')
 
-    def test_new_gate_or_routing_directive_keeps_its_enforcement_path(self):
-        self.notes = 'Original scope\nHQ-Approval: deploy-x: ship to prod'
+    def test_amended_gate_waits_then_dispatches_with_new_route(self):
+        self.notes = 'Original scope\nHQ-Approval: deploy-x | ship to prod\nHQ-Worker: worker-1'
         self.finish()
         self.assertEqual(self.posts, [])
-        self.asana.move.assert_called_once_with('t', 'd')
-        self.assertTrue(any(a['action'] == 'amendment-held' for a in self.adapter.actions))
+        self.asana.move.assert_not_called()
+        self.assertTrue(any(a['action'] == 'amendment-wait' for a in self.adapter.actions))
+        digest = self.adapter.approval_hash('deploy-x', 'ship to prod')
+        self.owner(f'HQ-APPROVAL-DECISION deploy-x {digest} approve: authorized')
+        self.finish()
+        self.assertIn('worker:worker-1', self.posts[0]['requirements'])
+        self.assertIn('ship to prod', self.posts[0]['brief'])
 
-    def test_failed_or_unknown_runs_keep_the_owner_workflow(self):
-        self.owner('More please.')
-        for state in ('failed', 'unknown'):
-            self.rows[1]['state'] = state
-            self.adapter.sync('t', 'running', self.stories, {'id': 1, 'state': state})
+    def test_queued_amendment_waits_and_resumes_after_gate(self):
+        self.notes = 'Original scope\nHQ-Approval: a | scope'
+        self.adapter.sync('t', 'ready', self.stories, {'id': 1, 'state': 'queued'})
+        self.assertEqual(self.rows[1]['state'], 'cancelled')
         self.assertEqual(self.posts, [])
-        self.asana.move.assert_called_with('t', 'v')
+        digest = self.adapter.approval_hash('a', 'scope')
+        self.owner(f'HQ-APPROVAL-DECISION a {digest} approve: authorized')
+        self.adapter.retry_replacement('t', self.stories, {'id': 1})
+        self.assertEqual(len(self.posts), 1)
+
+    def test_changed_route_replaces_old_pin(self):
+        self.notes = 'Original scope\nHQ-Agent: codex\nHQ-Worker: worker-1'
+        self.finish()
+        self.assertEqual(self.posts[0]['providers'][0], 'codex')
+        self.assertIn('worker:worker-1', self.posts[0]['requirements'])
+
+    def test_incomplete_amendment_gate_waits_without_review(self):
+        self.report = 'x\nHQ-Outcome: ' + json.dumps({'status': 'incomplete', 'error': 'e', 'completed': ['a'],
+                                                        'pending': ['b'], 'effects': 'none'})
+        self.notes = 'Original scope\nHQ-Approval: a | scope'
+        self.finish()
+        self.assertEqual(self.posts, [])
+        self.asana.move.assert_not_called()
+        digest = self.adapter.approval_hash('a', 'scope')
+        self.owner(f'HQ-APPROVAL-DECISION a {digest} approve: authorized')
+        self.finish()
+        self.assertEqual(len(self.posts), 1)
+
+    def test_invalid_amended_metadata_never_closes(self):
+        self.notes = 'Original scope\nHQ-Worker: unknown-host'
+        self.finish()
+        self.assertEqual(self.posts, [])
+        self.asana.move.assert_not_called()
+
+    def test_failed_run_keeps_the_owner_workflow_and_unknown_state_gets_one_reconciliation(self):
+        self.owner('More please.')
+        self.rows[1]['state'] = 'failed'
+        self.adapter.sync('t', 'running', self.stories, {'id': 1, 'state': 'failed'})
+        self.assertEqual(self.posts, [])
+        self.rows[1]['state'] = 'unknown'
+        self.adapter.sync('t', 'running', self.stories, {'id': 1, 'state': 'unknown'})
+        self.assertEqual([p['request_key'] for p in self.posts], ['asana:t:ready:s1-c1'])
+        self.assertIn('UNKNOWN', self.posts[0]['brief'])
 
     def test_incomplete_run_carries_the_amendment_in_its_one_continuation_without_resetting_the_budget(self):
         self.report = 'x\nHQ-Outcome: ' + json.dumps({'status': 'incomplete', 'error': 'flaky test', 'completed': ['s1'],
@@ -169,13 +210,15 @@ class AmendmentTests(unittest.TestCase):
         self.assertEqual(len(self.posts), 1)
         self.asana.move.assert_called_once_with('t', 'v')
 
-    def test_unknown_effects_stay_in_review_whatever_the_amendment(self):
+    def test_unknown_effects_continue_as_one_non_mutating_reconciliation_carrying_the_amendment(self):
         self.report = 'x\nHQ-Outcome: ' + json.dumps({'status': 'incomplete', 'error': 'e', 'completed': ['s'],
                                                       'pending': ['p'], 'effects': 'unknown'})
         self.owner('Also B.')
         self.finish()
-        self.assertEqual(self.posts, [])
-        self.asana.move.assert_called_once_with('t', 'v')
+        self.assertEqual([p['request_key'] for p in self.posts], ['asana:t:ready:s1-c1'])
+        self.assertIn('Also B.', self.posts[0]['brief'])
+        self.assertIn('never replay a commit', self.posts[0]['brief'])
+        self.assertNotIn('Treat Completed as verified', self.posts[0]['brief'])
 
 
 if __name__ == '__main__':

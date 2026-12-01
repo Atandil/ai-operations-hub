@@ -16,7 +16,7 @@ DEPLOY_STEP = re.compile(r'deploy(?:s)?\s+(?:to\s+)?(?P<target>[\w-]+)' + REVISI
 DEPLOY_READBACK = re.compile(
     r'(?:verify (?:deployment|deployed revision|(?:deployed )?sha)|post[- ]deploy verification of the rollout)'
     r'(?: on (?P<target>[\w-]+))?' + REVISION, re.I)
-DEPLOYED_SHA_FILE = '/srv/ai-ops-hub/DEPLOYED_SHA'  # optional install marker; override with config.deployed_sha_file
+DEPLOYED_SHA_FILE = '/srv/ai-ops-hub/DEPLOYED_SHA'  # Coordinator's own install marker, written by asana-install.sh
 FRESH_SECONDS = 900  # same freshness as hub_watch.WORKER_FRESH_SECONDS
 CONTINUATION_NOTE = '\n\n--- HQ automatic continuation ---\n'
 
@@ -85,12 +85,7 @@ class CompletionMixin:
             return False
 
     def continuation_stop(self, aid, reconcile_owner=False):
-        """why an exit-0 incomplete run is NOT continued automatically, or None when it may be.
-
-        At most one automatic continuation per Ready authorization: a run that is itself a continuation
-        (`<key>-c<aid>`) is never continued again, whatever its error key. A run needing an owner action
-        (`owner_action`), with no completed step, unknown effects or an owner hold (`HQ-Review`) stops too.
-        """
+        """Allow one continuation for each distinct reported error, without replaying unknown effects."""
         claim, review = self.claimed_outcome(aid)
         if review:
             return 'the agent requested an owner decision (HQ-Review)'
@@ -101,12 +96,18 @@ class CompletionMixin:
             return f'owner action needed: {action[:300]}'
         if not str(claim.get('error') or '').strip():
             return 'the incomplete outcome names no underlying error'
-        if claim.get('effects') not in CONTINUE_EFFECTS:
-            return 'side effects are unknown; reconcile them before re-arming'
-        if not any(str(c).strip() for c in claim.get('completed') or []):
+        unknown = claim.get('effects') not in CONTINUE_EFFECTS  # continues as a non-mutating reconciliation (see note)
+        if not unknown and not any(str(c).strip() for c in claim.get('completed') or []):
             return 'no completed step (no meaningful progress)'
-        if re.search(r'-[ca]\d+', self.assignment_view(aid)['assignment']['request_key']):
-            return 'this Ready move was already continued once'
+        key = self.assignment_view(aid)['assignment']['request_key']
+        error = re.sub(r'[^a-z0-9]+', '-', str(claim['error']).lower()).strip('-')
+        for previous in re.findall(r'-[ca](\d+)', key):
+            prior, _ = self.claimed_outcome(int(previous))
+            prior_error = re.sub(r'[^a-z0-9]+', '-', str(prior.get('error') or '').lower()).strip('-')
+            if not prior_error:
+                return 'previous continuation error unavailable; cannot safely establish a distinct error'
+            if error == prior_error:
+                return 'this error was already continued in this Ready move'
         route = self.__dict__.setdefault('routes', {})[aid] = self.continuation_route(claim, aid)
         return route['stop']
 
@@ -174,17 +175,33 @@ class CompletionMixin:
             return route['stop']
         error = re.sub(r'[^a-z0-9]+', '-', str(claim.get('error') or '').lower()).strip('-')[:60]
         verified, pending = self.trusted_delivery(aid, claim.get('pending') or [])
+        unknown = claim.get('effects') not in CONTINUE_EFFECTS
+        if unknown:
+            guidance = ('The effects of that run are UNKNOWN: first establish the actual state with non-mutating readbacks (Git, '
+                        'target, API, trusted receipts) and never replay a commit, deployment, send or external/client write. If '
+                        'delivery is verified, report success with that evidence; if partial or absent, do only the remaining '
+                        'work; if it stays unresolved, end incomplete with the exact evidence. Completed items below are '
+                        'unverified claims. ')
+        else:
+            guidance = ('Treat Completed as verified: do not re-audit or re-diagnose it; execute the first Pending step now. '
+                        'Re-check only what that step needs or what is stale or contradicted, and never repeat a commit, '
+                        'deployment or external write. If the previous method did not work, change method (for example a '
+                        'deterministic script or batch instead of manual steps) rather than repeat it. ')
         note = (f'Continuation of assignment {aid} after an incomplete run; same authorized scope. '
-                f'Underlying error: {error}. Treat Completed as verified: do not '
-                're-audit or re-diagnose it; execute the first Pending step now. Re-check only what that step needs or '
-                'what is stale or contradicted, and never repeat a commit, deployment or external write. '
-                'This is the only automatic continuation of this Ready move.\n'
+                f'Underlying error: {error}. {guidance}'
+                'Do not repeat a continuation for the same underlying error.\n'
                 f'Completed: {json.dumps(claim.get("completed") or [])[:4000]}\n'
                 + (f'Trusted delivery (wrapper evidence, not the agent claim): {verified}\n' if verified else '')
                 + f'Pending: {json.dumps(pending)[:4000]}')
         brief = old['brief'].split(CONTINUATION_NOTE, 1)[0]
         # Owner amendments made during the run travel with this one continuation (no extra budget, no reset).
         delta = delta or (self.amendment_needed(task, stories, old['brief']) if task else None)
+        if delta:
+            amended_route = self.amendment_route(task, stories, delta)
+            if amended_route is None:
+                return 'waiting for amended task gates or valid routing'
+            if delta['directives_changed']:
+                route = {**route, 'requirements': list(dict.fromkeys(amended_route['requirements'] + [r for r in route['requirements'] if r not in old['requirements']]))}
         if delta and claim.get('owner_action'):
             note += ('\nFirst reconcile the reported owner action against current owner scope. Continue only '
                      'outstanding authorised work if resolved; otherwise report the genuine owner action. '
@@ -192,8 +209,8 @@ class CompletionMixin:
         brief = (self.amended_brief(old['brief'], delta, CONTINUATION_NOTE + note) if delta
                  else (brief + CONTINUATION_NOTE + note).encode()[:32000].decode(errors='ignore'))
         body = {'request_key': f'{old["request_key"]}-c{aid}', 'task_id': int(old['task_id']), 'brief': brief,
-                'providers': old['providers'], 'requirements': route['requirements'], 'access': old['access'],
-                'timeout_seconds': int(old['timeout_seconds']), 'previous_assignment_id': int(aid)}
+                'providers': amended_route['providers'] if delta and delta['directives_changed'] else old['providers'], 'requirements': route['requirements'],
+                'access': amended_route['access'] if delta and delta['directives_changed'] else old['access'], 'timeout_seconds': int(old['timeout_seconds']), 'previous_assignment_id': int(aid)}
         self.actions.append({'action': 'continue', 'request_key': body['request_key'], 'error': error})
         if self.dry_run:
             return None

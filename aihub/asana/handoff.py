@@ -1,8 +1,9 @@
 """Assignment sync: report a finished attempt and move the task to its outcome section."""
 import base64
 import json
+import re
 
-from .common import AdapterError, TERMINAL, GATE_KEYS
+from .common import AdapterError, TERMINAL
 from .completion import SUCCESS
 
 
@@ -43,15 +44,13 @@ class HandoffMixin:
                 delta = None
                 if claim.get('owner_action'):
                     old = self.assignment_view(aid)['assignment']
-                    delta = self.amendments(task, stories, old['brief'])
-                    if delta and any(line.partition(':')[0] in GATE_KEYS for line in delta['held']):
-                        delta = None
+                    delta = self.amendments(task, stories, old['brief'])  # fresh read; errors fail closed
                 stop = self.continuation_stop(aid, reconcile_owner=True) if delta else self.continuation_stop(aid)
                 if stop is None:
                     self.review(task, stories, aid, shown,
-                                ['Continuing automatically: the one continuation of this Ready move.'])
-                    stop = self.continue_assignment(aid, task, stories, delta)  # a Coordinator error raises; the next poll retries
-                    if stop is None:
+                                ['Continuing automatically for this distinct error.'])
+                    stop = self.continue_assignment(aid, task, stories, delta)  # Coordinator errors retry on the next poll
+                    if stop is None or stop == 'waiting for amended task gates or valid routing':
                         return
                     self.comment_once(task, stories, f'[hq-a{aid}:no-continue]',
                                       f'Not continued: {stop}. Move the task to Ready to re-arm it.')
@@ -66,7 +65,17 @@ class HandoffMixin:
                     if recovering:
                         return  # stays Running for the one recovery attempt
             else:
+                if (state == 'unknown' or quota) and not outcome and not held:
+                    stop = self.reconcile_unknown(task, stories, aid, claim)
+                    if stop is None:
+                        self.review(task, stories, aid, shown, ['Effects are unknown: a non-mutating reconciliation attempt was '
+                                                                'queued under the same authorisation; nothing is replayed.'])
+                        return
+                    unreconciled = [f'Unknown effects not auto-reconciled: {stop}.']
+                else:
+                    unreconciled = []
                 advice, recovering = ([], False) if outcome or state == 'cancelled' else self.advise(task, aid, state, claim, None, held, stories)
+                advice = unreconciled + advice
                 advice += [] if recovering else self.advisor_digest(aid, final)
                 self.review(task, stories, aid, shown, advice)
                 if recovering:
@@ -91,6 +100,19 @@ class HandoffMixin:
             label = 'Failed' if target == 'failed' and self.sections[target] != self.sections['review'] else 'Review'
             self.act('move', task, {'to': label, 'assignment': aid},
                      lambda: self.asana.move(task, self.sections[target]))
+
+    def reconcile_unknown(self, task, stories, aid, claim):
+        """None when the one non-mutating reconciliation continuation is queued, else the reason it is not.
+
+        Deterministic receipts were already tried (claimed_outcome / trusted_delivery); this is the scoped verification
+        attempt for what they cannot establish. A run that is itself a continuation or recovery is not reconciled again.
+        """
+        try:
+            if re.search(r'-[ca]\d+$', self.assignment_view(aid)['assignment']['request_key']):
+                return 'a recovery or reconciliation already ran in this Ready move'
+            return self.continue_assignment(aid, task, stories)
+        except (AdapterError, KeyError, TypeError, ValueError) as error:
+            return f'reconciliation could not be queued ({error.__class__.__name__})'
 
     def follow_ups(self, task, aid, report):
         """Create each `HQ-Follow-Up: {"name": ..., "notes": ...}` line of a completed report once (max 3).

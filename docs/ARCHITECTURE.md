@@ -8,7 +8,7 @@
 | Coordinator | `api/` (PHP 8.4), `database/` (PostgreSQL 16) | Stores tasks, assignments, attempts, leases, progress events, reports and artefacts. Role-separated bearer tokens (HQ token for the adapter and operator, one token per worker). Runs as a non-owner database role. |
 | Worker | `aihub/worker_client.py`, `worker_delivery.py`, `dispatch.py` | Outbound-only. Registers capabilities, claims one assignment, runs one agent CLI in a fresh Git worktree, spools the result durably, then delivers it. |
 | Scheduler | `aihub/scheduler*.py` | Optional cadence engine: owner-approved definitions in an Asana *Scheduler* section create bounded work through the same Ready path. SQLite ledger for occurrences. |
-| Recovery Advisor | `aihub/asana/advisor.py` | Optional, off by default. One bounded model call may propose a recovery attempt before a task is parked; advice is untrusted and validated. |
+| Recovery Advisor | `aihub/asana/advisor.py`, `repair.py` | Optional, off by default. One bounded model call per Ready lineage and distinct error may propose a recovery attempt or a metadata repair before a task is parked; advice is untrusted and validated. |
 
 ## Broader operational architecture
 
@@ -35,6 +35,39 @@ Recovery Advisor uses a distinct model relay: the operational installation prefe
    outcome; anything unverified, held, or ambiguous goes to **Review**; genuine failures go to **Failed**.
    An exit code of 0 alone never closes a task.
 
+## Task flow
+
+```mermaid
+sequenceDiagram
+    participant O as Operator
+    participant A as Asana
+    participant D as Adapter
+    participant C as Coordinator
+    participant W as Worker
+    participant G as Git remote
+    O->>A: move task to Ready
+    D->>A: poll, read description and owner comments
+    D->>C: POST assignment (idempotent)
+    W->>C: claim (lease, fencing token)
+    W->>W: run agent in a fresh worktree
+    W->>C: upload report, patch, result
+    W->>G: push branch, optional squash to main, read back
+    D->>C: read receipts and HQ-Outcome
+    D->>A: Done, or Review / Failed with one comment
+```
+
+## Amendments, continuation and recovery
+
+| Mechanism | Behaviour | Status in this distribution |
+| --- | --- | --- |
+| Owner amendments | The current description and new owner comments are read before start and before closure. Unstarted work is replaced by a linked assignment; finished work receives a linked delta continuation. Changed gate or routing directives are re-evaluated and a pending gate keeps the amendment waiting. | Implemented, offline-tested |
+| Continuation | One per distinct `error` key, from the original brief; unknown effects get a non-mutating reconciliation instead of a replay. | Implemented, offline-tested |
+| Metadata repair | An unambiguous format error in an `HQ-Worker`, `HQ-Agent` or `HQ-Access` value (such as trailing prose) is repaired deterministically; only a registered value can result and scope is unchanged. With the advisor enabled, it may propose the value, validated in code. | Implemented; advisor part optional |
+| Recovery Advisor | Consulted only before an otherwise imminent Review or Failed move. It treats `owner_action` and `HQ-Review` as claims to challenge and, on verbatim evidence of an owner-free route, queues at most one linked recovery attempt per distinct error, preferring a different method. It never waives acceptance or `HQ-Approval`. | Optional, **disabled by default**; tested with fixtures, no live relay |
+| Scheduler | Owner-approved definitions create bounded work through the same Ready path. | Optional; needs `scheduler_state` |
+
+When the Recovery Advisor is disabled, absent or has no relay configured, the adapter takes the ordinary path and the Review comment is unchanged.
+
 ## Failure behaviour
 
 | Event | Behaviour |
@@ -45,8 +78,9 @@ Recovery Advisor uses a distinct model relay: the operational installation prefe
 | Worker crash or lost lease | Lease expires → attempt `unknown`. Never replayed automatically; needs `reconcile` by the operator. |
 | Stale worker after lease loss | Fencing token rejected on heartbeat, upload and delivery; the agent process group is killed. |
 | Coordinator unreachable | Results stay in the worker's spool (`state/pending`) and are delivered when it returns. |
-| Quota / rate limit | Recorded as provider state; assignment waits or routes to another provider if the brief allows. |
-| Incomplete run with progress | One automatic continuation per Ready move; a second incomplete goes to Review. |
+| Quota / rate limit | Recorded as provider state; assignment waits or routes to another provider if the brief allows. With one provider, it waits. |
+| Incomplete run with progress | One automatic continuation per distinct reported `error`; a repeated error, no progress, `owner_action` or `HQ-Review` goes to Review. |
+| Unknown effects | One linked, non-mutating reconciliation under the same authorisation; nothing is replayed. A second one in the chain goes to Review. |
 
 ## Data model
 
