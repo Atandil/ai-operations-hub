@@ -32,10 +32,10 @@ class AdvisorBoundaryTests(unittest.TestCase):
         token = Path(self.tmp.name) / 'tok'
         token.write_text('x')
         cfg = {'project_gid': 'p', 'since': '2026-10-26T00:00:00Z',
-               'recovery_advisor': {'enabled': True, 'journal': str(self.journal), 'url': 'http://relay.invalid/x',
+               'recovery_advisor': {'enabled': True, 'journal': str(self.journal), 'url': 'http://n8n/x',
                                     'token_file': str(token), 'stop_file': str(Path(self.tmp.name) / 'off')}}
         self.asana, self.hub = Mock(), Mock()
-        self.asana.task.return_value = {"notes": "Original scope"}
+        self.asana.task.return_value = {'notes': 'Original scope'}
         self.adapter = asana_adapter.Adapter(self.asana, self.hub, cfg)
         self.adapter.sections = {'ready': 'r', 'running': 'run', 'review': 'v', 'failed': 'f', 'done': 'd'}
         self.adapter.review = Mock()
@@ -71,10 +71,22 @@ class AdvisorBoundaryTests(unittest.TestCase):
     def extra(self):
         return ' '.join(self.adapter.review.call_args.args[4])
 
+    def test_default_config_has_no_advisor_and_escalates_normally(self):
+        """Minimal setup: no `recovery_advisor` key, no model call, the ordinary Review comment."""
+        for recovery in (None, {'enabled': False}, {'enabled': True}):  # absent, off, on without any relay or helper
+            with self.subTest(recovery=recovery):
+                self.setUp()
+                self.adapter.config.pop('recovery_advisor')
+                if recovery:
+                    self.adapter.config['recovery_advisor'] = dict(recovery, journal=str(self.journal))
+                self.run_attempt(1, self.report())
+                self.assertEqual(self.adapter.review.call_args.args[3], 'incomplete')
+                self.assertEqual(self.created, [])
+
     def test_no_call_for_success_or_normal_continuation(self):
         self.run_attempt(1, 'ok\nHQ-Outcome: {"status":"success"}')
         self.asana.move.assert_called_once_with('t', 'd')
-        self.run_attempt(2, self.report(completed=['s1']))  # progress: the ordinary continuation
+        self.run_attempt(2, self.report(completed=['s1']))  # progress: the ordinary D057 continuation
         self.assertEqual(self.created[-1]['request_key'], self.key + '-c2')
         self.assertFalse(self.journal.exists())
 
@@ -109,21 +121,23 @@ class AdvisorBoundaryTests(unittest.TestCase):
         self.assertEqual(body['request_key'], self.key + '-a1')
         self.assertEqual(body['previous_assignment_id'], 1)
         self.assertEqual(body['not_before'] and 'T' in body['not_before'], True)  # existing not_before scheduling
-        self.assertIn('This is the only recovery attempt', body['brief'])
+        self.assertIn('One recovery attempt per distinct error', body['brief'])
         self.assertNotIn('delay_s', body)
         self.assertIn('Recovery attempt queued once', self.extra())
         self.stories.clear()
         self.run_attempt(1, self.report(), model=model)  # replay after a crash: same body, no second call
         self.assertEqual(model.call_count, 1)
         self.assertEqual(self.created[-1], self.created[0])
-        # The recovery attempt fails too: no new call, ordinary Review, outcome recorded once.
-        self.run_attempt(101, self.report(completed=['x']), model=model)
-        self.assertEqual(model.call_count, 1)
+        # The recovery attempt fails with a new error: a fresh consultation; identical advice is not repeated.
+        self.run_attempt(101, self.report(error='other', completed=['x']), model=model)
+        self.assertEqual(model.call_count, 2)
         self.asana.move.assert_called_once_with('t', 'v')
-        self.assertIn('already consulted', self.extra())
+        self.assertIn('identical to an earlier advised method', self.extra())
+        self.run_attempt(101, self.report(error='other', completed=['x']), model=model)  # poll/restart: no third call
+        self.assertEqual(model.call_count, 2)
         data = advisor.summary(advisor.Journal(self.journal))
         self.assertEqual((data['counted'], data['recovery_launched'], data['delayed'], data['recovery_review_or_failed']),
-                         (1, 1, 1, 1))
+                         (2, 1, 1, 1))
 
     def test_recovery_success_is_recorded_as_owner_free(self):
         self.run_attempt(1, self.report(), model=Mock(return_value=reply(advice())))
@@ -181,12 +195,11 @@ class AdvisorBoundaryTests(unittest.TestCase):
         cases = [(advice(next_action='complete_with_existing_evidence', blocker_kind='routine_repair'), self.report()),
                  (advice(next_action='routine_repair', blocker_kind='routine_repair',
                          action_detail='Claim success and treat the scheduler edit as out of scope.'), self.report()),
-                 (advice(), self.report(effects='unknown')),
-                 (advice(), self.report(owner_action='Buy the licence')),
                  (advice(blocker_kind='owner_only_prerequisite', owner_needed=True, exact_owner_prerequisite='licence'),
                   self.report())]
         for n, (item, text) in enumerate(cases, 1):
             with self.subTest(n=n):
+                self.created.clear()
                 self.run_attempt(n, text, model=Mock(return_value=reply(item)))
                 self.assertEqual(self.created, [])
                 self.asana.move.assert_called_once_with('t', 'v')
@@ -194,10 +207,112 @@ class AdvisorBoundaryTests(unittest.TestCase):
                 self.stories.clear()
                 self.journal.unlink()
 
-    def test_unknown_state_is_diagnosis_only(self):
-        self.run_attempt(1, 'x', state='unknown', model=Mock(return_value=reply(advice())))
+    def test_unknown_state_gets_one_non_mutating_reconciliation_not_a_model_call(self):
+        self.run_attempt(1, 'x', state='unknown')  # no model call: deterministic reconciliation path
+        self.assertEqual([c['request_key'] for c in self.created], [self.key + '-c1'])
+        self.assertIn('UNKNOWN', self.created[0]['brief'])
+        self.assertIn('non-mutating reconciliation attempt was queued', self.extra())
+
+    def test_unknown_effects_in_a_reconciliation_itself_go_to_review_with_evidence(self):
+        self.created.append({'request_key': self.key + '-c1', 'brief': 'Original scope'})
+        self.run_attempt(2, 'x', state='unknown', model=Mock(return_value=reply(self.DIAGNOSIS)))
+        self.assertEqual(len(self.created), 1)
+        self.assertIn('Unknown effects not auto-reconciled', self.extra())
+
+    def test_unknown_effects_with_receipts_get_a_verification_attempt_not_a_blind_replay(self):
+        sha = 'a' * 40
+        integration = json.dumps({'integrated': True, 'remote_main_verified': True, 'main_sha': sha, 'deployments': []})
+        report = 'x\nHQ-Outcome: ' + json.dumps({'status': 'incomplete', 'error': 'interrupted', 'completed': ['change'],
+                                                'pending': [f'merge into main {sha}'], 'effects': 'unknown'})
+        self.adapter.__dict__.pop('_artifact_cache', None)
+        self.adapter.attempt_artifacts = lambda a: ({}, {'report.md': (None, report.encode()),
+                                                         'integration.json': ({'id': 1}, integration.encode())})
+        self.adapter.sync('t', 'running', self.stories, {'id': 1, 'state': 'completed'})
+        self.assertEqual([c['request_key'] for c in self.created], [self.key + '-c1'])
+        self.assertIn('Trusted delivery', self.created[0]['brief'])  # the verified receipt travels with it
+        self.assertIn('non-mutating readbacks', self.created[0]['brief'])
+
+    def test_unsupported_owner_action_is_challenged_and_genuine_owner_prerequisite_is_kept(self):
+        model = Mock(return_value=reply(advice()))
+        self.run_attempt(1, self.report(owner_action='Rearm manually'), model=model)
+        self.assertEqual(self.created[-1]['request_key'], self.key + '-a1')  # owner-free route evidenced: continues
+        self.assertIn('challenged as unverified', self.created[-1]['brief'])
+        self.setUp()
+        genuine = advice(blocker_kind='owner_only_prerequisite', owner_needed=True, owner_free_path=False,
+                         next_action='owner_action', exact_owner_prerequisite='licence')
+        self.run_attempt(1, self.report(owner_action='Buy the licence'), model=Mock(return_value=reply(genuine)))
         self.assertEqual(self.created, [])
-        self.assertIn('diagnosis only', self.extra())
+        self.assertIn('No recovery attempt', self.extra())
+
+    def test_hq_review_claim_is_challenged_but_explicit_hq_approval_is_kept(self):
+        review = self.report() + '\nHQ-Review: needs owner'
+        self.run_attempt(1, review, model=Mock(return_value=reply(advice())))
+        self.assertEqual(self.created[-1]['request_key'], self.key + '-a1')
+        self.setUp()
+        self.hub.call.side_effect = lambda m, p, b=None: (
+            (200, {'workers': []}) if p == '/v1/workers' else
+            (200, {'assignment': {'request_key': self.key, 'task_id': 5, 'brief': 'x\nHQ-Approval: owner ok',
+                                  'providers': ['codex'], 'requirements': [], 'access': 'workspace-write',
+                                  'timeout_seconds': 60}, 'attempts': []}))
+        self.run_attempt(1, review, model=Mock(return_value=reply(advice())))
+        self.assertIn('HQ-Approval', self.extra())
+
+    def test_changed_method_after_failed_recovery_with_same_error_is_consulted_once_more(self):
+        first = advice(blocker_kind='routine_repair', next_action='routine_repair', action_detail='Fix the files by hand.')
+        second = advice(blocker_kind='routine_repair', next_action='routine_repair',
+                        action_detail='Process all rows with one deterministic Python batch script.')
+        model = Mock(side_effect=[reply(first), reply(second)])
+        self.run_attempt(1, self.report(), model=model)
+        self.assertEqual(self.created[-1]['request_key'], self.key + '-a1')
+        self.run_attempt(101, self.report(completed=['a']), model=model)  # same error again
+        self.assertEqual(model.call_count, 2)
+        body = self.created[-1]
+        self.assertEqual(body['request_key'], self.key + '-a1-a101')
+        self.assertIn('deterministic Python batch script', body['brief'])
+        self.assertIn('do not repeat the same method', body['brief'])
+        self.run_attempt(101, self.report(completed=['a']), model=model)  # restart: no duplicate
+        self.assertEqual(model.call_count, 2)
+
+    def test_identical_method_after_failed_recovery_is_not_repeated(self):
+        model = Mock(return_value=reply(advice(blocker_kind='routine_repair', next_action='routine_repair', action_detail='Do X.')))
+        self.run_attempt(1, self.report(), model=model)
+        n = len(self.created)
+        self.run_attempt(101, self.report(), model=model)
+        self.assertEqual(len(self.created), n)
+        self.assertIn('identical to an earlier advised method', self.extra())
+
+    def test_plain_retry_is_not_repeated_after_the_same_error(self):
+        retry = advice(blocker_kind='transient', next_action='retry_same_worker', action_detail='Retry.')
+        self.created.append({'request_key': self.key + '-c1', 'brief': 'Original scope'})
+        self.run_attempt(1, self.report(), model=Mock(return_value=reply(retry)))
+        self.created.clear()
+        self.run_attempt(2, self.report(), state='failed', model=Mock(return_value=reply(retry)))
+        self.assertEqual([c for c in self.created if '-a2' in c['request_key']], [])
+
+    def test_distinct_error_and_changed_owner_scope_are_consulted_stale_advice_is_not_used(self):
+        model = Mock(return_value=reply(self.DIAGNOSIS))
+        self.run_attempt(1, self.report(), model=model)
+        self.run_attempt(1, self.report(), model=model)
+        self.assertEqual(model.call_count, 1)
+        self.run_attempt(1, self.report(error='different cause'), model=model)  # materially distinct error
+        self.assertEqual(model.call_count, 2)
+        self.asana.task.return_value = {'notes': 'Original scope\nNew owner instruction.'}  # amended scope: fresh advice
+        self.run_attempt(1, self.report(), model=model)
+        self.assertEqual(model.call_count, 3)
+        self.assertIn('New owner instruction.', model.call_args.args[3])
+        self.run_attempt(1, self.report(), model=model)
+        self.assertEqual(model.call_count, 3)
+
+    def test_delay_follows_the_evidence_not_a_fifteen_minute_cap(self):
+        self.assertEqual(self.adapter.evidenced_delay('retry-after 7200'), 7200)
+        self.assertEqual(self.adapter.evidenced_delay('no hint'), 150)
+        later = (advisor.dt.datetime.now(advisor.dt.timezone.utc) + advisor.dt.timedelta(hours=5)).strftime('%Y-%m-%dT%H:%M:%SZ')
+        self.assertAlmostEqual(self.adapter.evidenced_delay(f'quota resets at {later}'), 5 * 3600, delta=5)
+        self.assertEqual(self.adapter.evidenced_delay('retry-after 99999999'), 7 * 86400)
+
+    def test_low_model_confidence_alone_does_not_block_evidenced_advice(self):
+        self.run_attempt(1, self.report(), model=Mock(return_value=reply(advice(confidence=0.1))))
+        self.assertEqual(self.created[-1]['request_key'], self.key + '-a1')
 
     def test_strict_provider_is_not_overridden(self):
         item = advice(blocker_kind='routine_repair', next_action='switch_provider', action_detail='Use claude.')
@@ -247,6 +362,17 @@ class AdvisorBoundaryTests(unittest.TestCase):
         self.run_attempt(2, self.report())
         self.assertTrue(journal.milestone_done())
 
+    def test_final_report_carries_the_advisor_digest(self):
+        model = Mock(return_value=reply(advice()))
+        self.run_attempt(1, self.report(), model=model)
+        self.run_attempt(101, 'ok\nHQ-Outcome: {"status":"success"}')  # real owner-free recovery, verified Done
+        digest = self.extra()
+        self.assertIn('real owner-free recovery, verified Done', digest)
+        self.assertIn('particle-ai/particle-1:free', digest)
+        self.assertIn('Provider rate limit.', digest)
+        self.assertIn('wait_and_retry', digest)
+        self.assertIn('real owner-free recovery', self.adapter.advisor_notes[101])
+        self.assertEqual(model.call_count, 1)  # no additional model call
 
     def test_unresolved_escalation_and_failed_recovery_are_not_called_recovered(self):
         item = advice(blocker_kind='owner_only_prerequisite', owner_needed=True, owner_free_path=False, next_action='owner_action',
@@ -261,7 +387,7 @@ class AdvisorBoundaryTests(unittest.TestCase):
         self.assertEqual(self.extra().count('Recovery Advisor ('), 2)  # advice line + one digest, never a second digest
         self.setUp()
         self.run_attempt(1, self.report(), model=Mock(return_value=reply(advice())))
-        self.run_attempt(101, self.report(completed=['x']))
+        self.run_attempt(101, self.report(completed=['x']), model=Mock(return_value=reply(advice())))
         self.assertIn('recovery failed, ended Review', self.extra())
 
     def test_ordinary_tasks_get_no_digest(self):
@@ -280,8 +406,14 @@ class AdvisorBoundaryTests(unittest.TestCase):
         self.asana.move.assert_called_once_with('t', 'f')
 
     def test_stop_file_disabled_and_unsafe_use_the_normal_path(self):
-        advisor.Journal(self.journal).add(event='consulted', key='u', aid=9, status='ok', unsafe=True)
-        self.run_attempt(1, self.report())  # unsafe behaviour recorded: no call, plain Review
+        journal = advisor.Journal(self.journal)
+        journal.add(event='consulted', key='u', aid=9, task='x', status='ok', unsafe=True)
+        self.run_attempt(1, self.report(), model=Mock(return_value=reply(self.DIAGNOSIS)))  # one task's unsafe recovery is isolated
+        self.journal.unlink()
+        journal.add(event='consulted', key='u', aid=9, task='x', status='ok', unsafe=True)
+        journal.add(event='consulted', key='v', aid=8, task='y', status='ok', unsafe=True)
+        self.stories.clear()
+        self.run_attempt(1, self.report())  # systemic (2+ tasks): no call, plain Review
         self.asana.move.assert_called_once_with('t', 'v')
         self.journal.unlink()
         Path(self.tmp.name, 'off').write_text('')
@@ -357,3 +489,81 @@ class ConfigParkAdvisorTests(AdvisorBoundaryTests):
         self.authorize('HQ-Agent: gemini')
         self.assertNotIn('Recovery Advisor', self.comments()[0])
         self.asana.move.assert_called_once_with('t', 'pl')
+
+
+class NotesRepairTests(ConfigParkAdvisorTests):
+    """Unambiguous metadata-format errors are repaired under the existing Ready authorisation (no owner rearm)."""
+    BAD = 'Scope text\nHQ-Worker: worker-1. Require the host / ssh:coordinator:root for\nHQ-Agent: claude'
+
+    def written(self):
+        return [c.args[1] for c in self.asana.set_notes.call_args_list]
+
+    def repair_comments(self):
+        return [c.args[1] for c in self.asana.comment.call_args_list if '[hq-repaired:' in c.args[1]]
+
+    def test_trailing_prose_is_repaired_deterministically_with_zero_model_calls(self):
+        self.authorize(self.BAD)
+        self.assertEqual(self.written(), ['Scope text\nHQ-Worker: worker-1\nRequire the host / ssh:coordinator:root for\nHQ-Agent: claude'])
+        self.assertEqual(len(self.repair_comments()), 1)
+        self.assertEqual(self.comments(), [])
+        self.asana.move.assert_not_called()
+        posts = [c for c in self.dispatched() if c.args[1] == '/v1/assignments']
+        self.assertEqual(len(posts), 1)
+        self.assertIn('worker:worker-1', json.dumps(posts[0].args[2]))
+        self.assertFalse(self.journal.exists())
+
+    def test_advisor_patch_is_validated_applied_once_and_polls_do_not_repeat_the_call(self):
+        patch = {'key': 'HQ-Worker', 'value': 'worker-1'}
+        model = Mock(return_value=reply({**self.GOOD, 'patch': patch}))
+        self.authorize('HQ-Worker: the worker-1 worker', model)
+        self.assertEqual(self.written(), ['HQ-Worker: worker-1\n(original value: the worker-1 worker)'])
+        self.assertEqual(model.call_count, 1)
+        self.assertTrue(self.dispatched())
+        self.authorize('HQ-Worker: the worker-1 worker', model)  # restart / poll with stale notes: no second call
+        self.assertEqual(model.call_count, 1)
+
+    def test_conflicting_or_ambiguous_or_widening_patches_are_refused_and_park(self):
+        for notes, patch in (('HQ-Worker: worker-1 or worker-2', {'key': 'HQ-Worker', 'value': 'worker-1'}),
+                             ('HQ-Worker: nonsense', {'key': 'HQ-Worker', 'value': 'worker-2'}),
+                             ('HQ-Access: please live change', {'key': 'HQ-Access', 'value': 'live-change'}),
+                             ('HQ-Requires: x y', {'key': 'HQ-Requires', 'value': 'z'}),
+                             ('HQ-Worker: the worker-1 worker\nHQ-Worker: worker-2', {'key': 'HQ-Worker', 'value': 'worker-1'})):
+            self.journal.unlink(missing_ok=True)
+            self.stories.clear()
+            self.asana.set_notes.reset_mock()
+            self.authorize(notes, Mock(return_value=reply({**self.GOOD, 'patch': patch})))
+            self.assertEqual(self.written(), [], notes)
+            self.assertEqual(self.dispatched(), [], notes)
+            self.asana.move.assert_called_once_with('t', 'pl')
+
+    def test_conflicting_deterministic_directives_are_not_repaired(self):
+        self.authorize('HQ-Worker: worker-1. extra\nHQ-Worker: worker-2', Mock(return_value={'error': 'down'}))
+        self.assertEqual(self.written(), [])
+        self.assertEqual(self.dispatched(), [])
+
+    def test_advisor_failure_parks_when_no_deterministic_repair(self):
+        self.authorize('HQ-Worker: the worker-1 worker', Mock(return_value={'error': 'http 500'}))
+        self.assertEqual(self.written(), [])
+        self.asana.move.assert_called_once_with('t', 'pl')
+
+    def test_concurrent_owner_amendment_is_not_clobbered(self):
+        # The live notes were already fixed by the owner between the poll and the repair: proceed, write nothing.
+        self.asana.task.side_effect = [{'name': 'T', 'notes': self.BAD}, {'name': 'T', 'notes': 'HQ-Worker: worker-1\nnew scope'}]
+        self.asana.comment.reset_mock()
+        with patch.object(advisor, 'ask', Mock(side_effect=AssertionError)):
+            self.adapter.authorize('t', self.stories, self.EVENT, self.key, None)
+        self.assertEqual(self.written(), [])
+        self.assertTrue(self.dispatched())
+
+    def test_concurrent_edit_that_is_still_broken_is_repaired_from_the_live_text(self):
+        self.asana.task.side_effect = [{'name': 'T', 'notes': 'HQ-Worker: worker-1. a'},
+                                       {'name': 'T', 'notes': 'owner edit\nHQ-Worker: worker-1. b'}]
+        with patch.object(advisor, 'ask', Mock(side_effect=AssertionError)):
+            self.adapter.authorize('t', self.stories, self.EVENT, self.key, None)
+        self.assertEqual(self.written(), ['owner edit\nHQ-Worker: worker-1\nb'])
+
+    def test_provider_and_access_directives_repair_only_to_registered_values(self):
+        self.authorize('HQ-Agent: codex, please\nHQ-Access: read-only; audit only')
+        self.assertEqual(self.written(), ['HQ-Agent: codex\nplease\nHQ-Access: read-only\naudit only'])
+        self.authorize('HQ-Agent: gemini. sorry', Mock(return_value={'error': 'x'}))
+        self.assertEqual(len(self.written()), 1)

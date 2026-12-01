@@ -10,5 +10,6 @@ Other signals: `HQ-Delivery: integrate|deploy|push …` requests wrapper-perform
 `HQ-Follow-Up` asks for a separate task; `HQ-Review: <reason>` holds the task for the owner. The wrapper performs
 merges, deployments and read-back; agents must not list those as `pending`.
 
-One automatic continuation per Ready move is allowed after an incomplete run that made progress with `none` or
-`known` effects; a second incomplete run, unknown effects or `HQ-Review` go to Review.
+An incomplete run that made progress with `none` or `known` effects is continued automatically once per distinct `error`
+key; a repeated identical error, no progress, `owner_action` or `HQ-Review` go to Review. Unknown effects queue one
+non-mutating reconciliation (state is read back, nothing is replayed); a second unknown in the same chain goes to Review.

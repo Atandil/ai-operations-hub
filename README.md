@@ -12,7 +12,8 @@ In the creator’s broader operational architecture, n8n connects services and h
 - **Coordinates workers:** leases, fencing and idempotent assignments protect against duplicate execution; uncertain outcomes require reconciliation.
 - **Runs coding agents:** workers use authenticated Claude Code or Codex CLIs, with optional capability-based routing.
 - **Delivers and records results:** workers commit and push changes, read back delivery, and retain reports, patches, metrics and digests. Optional integration and deployment hooks are configured by the operator.
-- **Supports recovery:** an optional Recovery Advisor can propose a bounded recovery attempt; its advice is validated before use.
+- **Supports recovery:** a task that stops with progress is continued once per distinct error, unknown effects are reconciled rather than replayed, and an optional Recovery Advisor can propose a bounded recovery attempt or metadata repair; its advice is validated before use.
+- **Runs with one provider:** the minimal setup needs one logged-in agent CLI, Git and Docker Compose. The Advisor, OpenRouter, Groq, Copilot and n8n are optional; see [Providers](docs/PROVIDERS.md#minimal-setup).
 
 ## Architecture
 
@@ -58,7 +59,7 @@ The example creates a task through the native API, runs a worker, pushes to a di
 | Core | The original installation is in everyday use. A clean-clone Compose run of the public distribution passed health and all 21 synthetic end-to-end checks on Linux. |
 | Claude Code | Used in the original installation; the public distribution also has a recorded real-agent [example](docs/EXAMPLE.md). |
 | Asana and Codex | Used in the original installation. The public distribution's Asana adapter and Codex command construction and parsing have offline tests; the local example uses the native task API. |
-| Recovery Advisor | Used as a pilot in the original installation. The public distribution has offline tests and requires an operator-provided relay; it is disabled by default. |
+| Recovery Advisor | In use in the original installation. The public distribution has fixture-based offline tests, including the disabled and unconfigured cases; it needs an operator-provided relay or helper and is disabled by default. |
 
 The optional Scheduler, deploy hooks and provider integrations need configuration appropriate to your environment. See [Providers](docs/PROVIDERS.md) and [Scope and deployment](docs/SCOPE.md). Run the test suite with `scripts/test.sh`; protocol tests require PHP with `pdo_pgsql` and PostgreSQL binaries.
 

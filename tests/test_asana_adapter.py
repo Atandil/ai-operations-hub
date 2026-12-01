@@ -596,6 +596,7 @@ class ContinuationTests(unittest.TestCase):
         self.stories = []
         self.asana.comment.side_effect = lambda task, text: None
         self.created = []
+        self.reports = {}
 
         def call(method, path, body=None):
             if method == 'POST':
@@ -610,7 +611,8 @@ class ContinuationTests(unittest.TestCase):
 
     def run_attempt(self, aid, report):
         self.adapter.__dict__.pop('_artifact_cache', None)
-        self.adapter.attempt_artifacts = lambda a: ({}, {'report.md': (None, report.encode())})
+        self.reports[aid] = report
+        self.adapter.attempt_artifacts = lambda a: ({}, {'report.md': (None, self.reports.get(a, '').encode())})
         self.asana.move.reset_mock()
         before = len(self.created)
         self.adapter.sync('t', 'running', self.stories, {'id': aid, 'state': 'completed'})
@@ -633,11 +635,12 @@ class ContinuationTests(unittest.TestCase):
         self.assertEqual(self.adapter.review.call_args.args[3], 'incomplete')
         self.assertIn('Continuing automatically', self.adapter.review.call_args.args[4][0])
         self.asana.comment.assert_not_called()  # the decision is a line of the review comment only
-        # The continuation itself is never continued, whatever its (new or reworded) error key.
-        for aid, err in ((101, 'deploy hook timeout'), (102, 'pytest import error')):
-            self.assertFalse(self.run_attempt(aid, self.incomplete(err, ['step 1', 'step 2'])))
-            self.asana.move.assert_called_once_with('t', 'v')
-            self.assertIn('already continued once', self.adapter.review.call_args.args[4][-1])
+        # A distinct failure may continue; an already continued failure may not.
+        self.assertTrue(self.run_attempt(101, self.incomplete('deploy hook timeout', ['step 1', 'step 2'])))
+        self.assertEqual(self.created[-1]['request_key'], 'asana:t:ready:s1-c1-c101')
+        self.assertFalse(self.run_attempt(102, self.incomplete('pytest import error', ['step 1', 'step 2'])))
+        self.asana.move.assert_called_once_with('t', 'v')
+        self.assertIn('already continued', self.adapter.review.call_args.args[4][-1])
 
     def test_owner_action_goes_straight_to_review(self):
         report = 'x\nHQ-Outcome: ' + json.dumps({'status': 'incomplete', 'error': 'pixel id missing', 'completed': ['s'],
@@ -676,7 +679,6 @@ class ContinuationTests(unittest.TestCase):
         self.assertTrue(self.run_attempt(1, self.incomplete('a', ['step 1'])))
         self.created.clear()  # a fresh Ready move (no continuation suffix) for each case below
         cases = [self.incomplete('b', []),                              # no completed step
-                 self.incomplete('c', ['step 2'], effects='unknown'),  # uncertain writes: reconcile first
                  self.incomplete('d', ['step 3']) + '\nHQ-Review: owner must choose the vendor',  # genuine Review
                  'Done, I think.',                                     # exit 0 without an outcome
                  'x\nHQ-Outcome: {"status":"incomplete","completed":["s"],"effects":"none"}']  # no error key
@@ -684,7 +686,7 @@ class ContinuationTests(unittest.TestCase):
             with self.subTest(report=report[-60:]):
                 self.assertFalse(self.run_attempt(n, report))
                 self.asana.move.assert_called_once_with('t', 'v')
-        self.assertEqual(self.adapter.review.call_args_list[3].args[3], 'completed')  # HQ-Review is not "incomplete"
+        self.assertEqual(self.adapter.review.call_args_list[2].args[3], 'completed')  # HQ-Review is not "incomplete"
 
     def test_success_claim_closes_and_post_retry_is_idempotent(self):
         self.assertFalse(self.run_attempt(1, 'All done.\nHQ-Outcome: {"status":"success"}'))
@@ -795,7 +797,6 @@ class ContinuationRoutingTests(ContinuationTests):
         self.assertIn('Your action: Restore ssh:boiler:u757794557 on worker worker-1', self.adapter.review.call_args.args[4][0])
 
     def test_stops_preserved_with_needs(self):
-        self.assertFalse(self.run_attempt(1, self.report(needs=['repo:x'], effects='unknown')))
         self.assertFalse(self.run_attempt(2, self.report(needs=['repo:x'], completed=[])))
         self.assertFalse(self.run_attempt(3, self.report(needs=['repo:x'], owner_action='Do it')))
         self.assertEqual(self.created, [])

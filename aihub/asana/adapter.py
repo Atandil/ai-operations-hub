@@ -17,9 +17,11 @@ from .handoff import HandoffMixin
 from .completion import CompletionMixin
 from .advisor import AdvisorMixin
 from .amend import AmendMixin
+from .repair import RepairMixin
 
 
-class Adapter(RoutingMixin, ApprovalsMixin, AuthorizeMixin, HandoffMixin, CompletionMixin, AdvisorMixin, AmendMixin):
+class Adapter(RoutingMixin, ApprovalsMixin, AuthorizeMixin, HandoffMixin, CompletionMixin, AdvisorMixin, AmendMixin,
+              RepairMixin):
     def __init__(self, asana, hub, config, dry_run=False, now=utc_now):
         self.asana, self.hub, self.config, self.dry_run, self.now = asana, hub, config, dry_run, now
         self.project = str(config['project_gid'])

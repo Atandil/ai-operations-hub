@@ -54,7 +54,12 @@ class AuthorizeMixin:
                 configured = self.gates(info)
                 self.routing(info, configured)
             except ConfigError as error:
-                return self.config_error(task, stories, event, f'invalid task metadata: {error}', info=info)
+                fixed = None if scheduler_snapshot else self.repair_notes(task, stories, event, info, error)
+                if fixed is None:
+                    return self.config_error(task, stories, event, f'invalid task metadata: {error}', info=info)
+                info = live = fixed
+                configured = self.gates(info)
+                self.routing(info, configured)
             if (configured['dependencies'] or configured['not_before'] or configured['approvals']
                     or any(line.partition(':')[0] in ROUTING_KEYS for line in directive_lines(info.get('notes')))):
                 frozen = info

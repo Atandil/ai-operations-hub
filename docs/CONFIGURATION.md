@@ -31,7 +31,7 @@ deployment terminate TLS in a reverse proxy, set `HUB_TRUSTED_PROXY=1` (and remo
 | `people_file` | no | Defaults to `config/people.json`, else `config/people.example.json`. |
 | `defaults` | no | `providers`, `access`, `requirements`, `timeout_seconds`. |
 | `scheduler_state` | no | SQLite path; enables the Scheduler. |
-| `recovery_advisor` | no | `{"enabled": false}` by default. |
+| `recovery_advisor` | no | Off by default; see [Recovery Advisor](#recovery-advisor-optional). |
 
 Run one cycle: `python3 -m aihub.asana_adapter --config /etc/ai-ops-hub/adapter.json [--dry-run]`.
 `--dry-run` reads Asana and the coordinator and prints planned actions without writing. systemd templates are in
@@ -40,6 +40,21 @@ Run one cycle: `python3 -m aihub.asana_adapter --config /etc/ai-ops-hub/adapter.
 Task directives (one per line in the task notes): `HQ-Agent: auto|claude|codex`, `HQ-Agent-Strict`,
 `HQ-Access: workspace-write|read-only`, `HQ-Worker: <id>`, `HQ-Requires: <label>`, `HQ-Integrate: main`,
 `HQ-Not-Before: <time>`, `HQ-Approval: <id> | <scope>`, `HQ-Web: off`. Unknown directives park the task.
+
+## Recovery Advisor (optional)
+
+Absent or `{"enabled": false}`: no model is ever called and no configuration below is needed. `enabled: true` additionally requires a route,
+otherwise it behaves as disabled:
+
+| Key | Meaning |
+| --- | --- |
+| `url`, `token_file` | A webhook you operate. It receives `{system, user}` and returns a model reply; the Hub ships no relay. |
+| `copilot_cmd` | Alternative: a local helper command (list) that reads the same JSON on stdin. Preferred over `url` when both exist; `url` is then the fallback. |
+| `journal`, `stop_file` | JSONL case journal (default `/var/lib/ai-ops-hub/recovery-advisor.jsonl`) and an optional file whose presence pauses the advisor. |
+| `timeout`, `max_tokens`, `copilot_timeout` | Bounds for one model call. |
+
+The model sees a scrubbed case summary, never credentials; its reply is validated against a schema and must quote verbatim evidence before any
+recovery assignment is queued. At most two calls are made per case.
 
 ## Worker
 
