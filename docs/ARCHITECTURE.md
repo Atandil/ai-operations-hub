@@ -1,5 +1,11 @@
 # Architecture
 
+## Architecture overview
+
+*Earlier diagram. The provider-routing icon and dashed arrows reflect an earlier illustration. The Hub selects an eligible worker and an authorised agent CLI (Claude Code or Codex) using the task's constraints and registered worker capabilities. The Recovery Advisor is disabled by default and can call an operator-supplied webhook relay or local helper. The Copilot helper, n8n relay, model services and external-service connectors shown are optional integrations configured outside the public distribution.*
+
+![Architecture overview showing Asana, the coordinator, workers, Git delivery and optional integrations](assets/architecture-overview.png)
+
 ## Components
 
 | Component | Code | Role |
