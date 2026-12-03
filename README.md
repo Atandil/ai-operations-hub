@@ -17,23 +17,9 @@ In the creator’s broader operational architecture, n8n connects services and h
 
 ## Architecture
 
-```mermaid
-flowchart LR
-    Owner([Operator]) -->|Ready| Asana[(Asana)]
-    Asana -->|poll| Adapter[Asana adapter]
-    Adapter -->|assignment| API[Coordinator API]
-    API --- DB[(PostgreSQL)]
-    Worker[Outbound worker] -->|claim and report| API
-    Worker -->|worktree| Agent[Claude Code / Codex]
-    Worker -->|deliver and verify| Git[(Git repository)]
-    Adapter -->|verified outcome| Asana
-    Adapter -.->|recovery relay| N8N[n8n workflows]
-    N8N -.->|model fallback| OR[OpenRouter]
-    Worker -.->|optional direct access| OR
-    N8N -.->|integrations and notifications| Services[External services]
-```
+![AI Operations Hub architecture showing Asana, the coordinator, Linux workers, Git delivery and optional integrations](docs/assets/architecture-overview.png)
 
-The coordinator and database hold coordination state and evidence; Asana remains the task register. Dotted links show integrations in the broader installation, with the worker route configurable independently of the recovery relay. The original installation recorded 197 worker-delivered commits over five weeks; see the [usage evidence](docs/EXAMPLE.md#anonymised-usage-evidence). See [Architecture](docs/ARCHITECTURE.md) and [Security](docs/SECURITY.md).
+The coordinator and database hold coordination state and evidence; Asana remains the task register. The Recovery Advisor is disabled by default and uses an operator-supplied relay or helper when configured. Workers select an authorised agent CLI through capability-based routing. The original installation recorded 197 worker-delivered commits over five weeks; see the [usage evidence](docs/EXAMPLE.md#anonymised-usage-evidence). See [Architecture](docs/ARCHITECTURE.md) and [Security](docs/SECURITY.md).
 
 ## Quickstart
 
