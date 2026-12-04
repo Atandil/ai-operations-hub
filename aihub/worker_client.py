@@ -29,6 +29,7 @@ from . import dispatch, registry, version
 QUOTA_PATTERN = re.compile(r'rate.?limit|usage limit|quota|too many requests|\b429\b', re.IGNORECASE)
 ARTIFACT_LIMIT = 4 * 1024 * 1024
 QUOTA_MEMORY_SECONDS = 3600
+QUOTA_PRESTART_SECONDS = 60  # a quota error this soon with a clean workspace means no work started
 
 
 from .worker_outcome import BUSY_EXIT, CONVERGING_HOOKS, requested_delivery, validate_required_files  # noqa: F401
@@ -323,6 +324,14 @@ class Worker(DeliveryMixin):
     def _artifact_json(artifacts, name):
         return json.loads(base64.b64decode(next(a['content_base64'] for a in artifacts if a['name'] == name)))
 
+    def _untouched(self, workdir, git):
+        """True only when the attempt workspace has no edits and no commit since it was prepared."""
+        try:
+            return (not self._git('status', '--porcelain', cwd=workdir, hub_key=False)
+                    and self._git('rev-parse', 'HEAD', cwd=workdir, hub_key=False) == git['base_commit'])
+        except (OSError, subprocess.SubprocessError):
+            return False
+
     def _quota_hit(self, provider, body):
         observed = iso(utcnow())
         quota = self._load('quota.json') or {}
@@ -446,6 +455,12 @@ class Worker(DeliveryMixin):
             body.update(outcome='cancelled')
         elif status == 'failed' and not timed_out and exit_code != 0 and QUOTA_PATTERN.search(output or ''):
             self._quota_hit(provider, body)
+            if git and agent_end - started < QUOTA_PRESTART_SECONDS and self._untouched(workdir, git):
+                # Quota at startup with an untouched workspace: nothing ran, so the authorisation is not spent and
+                # the coordinator defers or switches provider instead of reconciling unknown effects.
+                body.update(outcome='not_started', artifacts=[],
+                            error=clip(f'Provider quota hit before any work: {error or "usage limit"}', 1000))
+                return {'attempt_id': attempt, 'body': body}
         else:
             body['outcome'] = status
         return {'attempt_id': attempt, 'body': body, 'artifacts': artifacts}
@@ -556,6 +571,8 @@ def main(argv=None):
     parser.add_argument('--git-ssh-key', help='Repository-scoped deploy key used only by the worker process.')
     parser.add_argument('--agent-shell', action='store_true',
                         help='Let Claude run shell commands (tests) in write tasks; git commit/push stay denied.')
+    parser.add_argument('--pre-integration-check', action='store_true',
+                        help='Before merging to main, run Ruff (if installed) and the changed tests/test_*.py modules on the merge tree.')
     parser.add_argument('--no-web', action='store_true', help='Do not offer web search/fetch (default: allowed unless a brief says HQ-Web: off).')
     parser.add_argument('--deploy-hook', action='append', default=[], metavar='NAME=PATH',
                         help='Operator-installed deploy hook usable by briefs with `HQ-Deploy: NAME`.')
@@ -575,6 +592,7 @@ def main(argv=None):
                     deploy_hooks=dict(item.partition('=')[::2] for item in args.deploy_hook),
                     github_token_file=args.github_token_file, openrouter_key_file=args.openrouter_key_file,
                     ssh_hints=args.advertise_ssh_config)
+    worker.pre_integration_check = args.pre_integration_check
     print(json.dumps(check(worker), indent=2) if args.check else worker.run_once())
 
 

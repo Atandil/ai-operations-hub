@@ -28,6 +28,8 @@ class HandoffMixin:
                 and self.retry_replacement(task, stories, summary):
             return
         if state in TERMINAL or state == 'unknown':
+            if state != 'cancelled' and self.revoked(task):
+                return  # owner stop since this cycle began: no continuation, recovery or outcome move (cancel_moved reports)
             outcome = self.completion_target(aid) if state == 'completed' else None
             if outcome and self.convergence_pending(aid):
                 return  # trusted receipts so far are complete; wait for Coordinator to converge (no AI, no new assignment)
@@ -36,9 +38,10 @@ class HandoffMixin:
             shown = 'incomplete' if state == 'completed' and not held and claim.get('status') not in SUCCESS else state
             reason = (summary.get('state_reason') or '').lower()
             quota = any(term in reason for term in ('quota', 'rate limit', 'rate_limit', 'rate-limit', '429'))
-            # A failed run that ended on a genuine owner-only step after independent work is Review, not a failure.
-            target = 'failed' if state == 'failed' and not quota and not self.owner_blocked(aid) else 'review'
-            final = 'Done' if outcome else target.capitalize()
+            # Review is only for a genuine owner decision (the agent's HQ-Review or an advisor-confirmed decision);
+            # every technical stop after feasible recovery is Failed. Settled again after the advisor below.
+            target = 'failed'
+            final = 'Done' if outcome else 'Failed'
             if shown == 'incomplete':
                 # One comment per assignment: the continuation decision is a line of its review comment.
                 delta = None
@@ -58,7 +61,8 @@ class HandoffMixin:
                     action = str(claim.get('owner_action') or '').strip() \
                         or self.__dict__.get('routes', {}).get(aid, {}).get('action', '')
                     advice, recovering = self.advise(task, aid, state, claim, stop, held, stories)
-                    advice += [] if recovering else self.advisor_digest(aid, final)
+                    target = self.escalation_target(aid, held)
+                    advice += [] if recovering else self.advisor_digest(aid, target.capitalize())
                     self.review(task, stories, aid, shown,
                                 ([f'Your action: {action[:300]}'] if action else [])
                                 + [f'Not continued automatically: {stop}. Move the task to Ready to re-arm it.'] + advice)
@@ -76,6 +80,8 @@ class HandoffMixin:
                     unreconciled = []
                 advice, recovering = ([], False) if outcome or state == 'cancelled' else self.advise(task, aid, state, claim, None, held, stories)
                 advice = unreconciled + advice
+                target = self.escalation_target(aid, held)
+                final = 'Done' if outcome else target.capitalize()
                 advice += [] if recovering else self.advisor_digest(aid, final)
                 self.review(task, stories, aid, shown, advice)
                 if recovering:
@@ -83,12 +89,12 @@ class HandoffMixin:
             # Backend read-only quota interruptions historically use state=failed.
             if state == 'unknown' or quota:
                 self.comment_once(task, stories, f'[hq-a{aid}:retained]',
-                    'Review required. Unknown effects require reconciliation; a launched quota '
-                    'interruption consumes the attempt. Nothing was replayed; owner reconciliation is needed.')
+                    'Effects are unknown or a launched quota interruption consumed the attempt, and the non-mutating '
+                    'reconciliation is exhausted or unavailable. Nothing was replayed. Move the task to Ready to '
+                    're-arm it once the cause is resolved.')
                 self.advisor_outcome(aid, 'unknown', state)
-                if section != 'review':
-                    self.act('move', task, {'to': 'Review', 'assignment': aid},
-                             lambda: self.asana.move(task, self.sections['review']))
+                if section != target:
+                    self.move_terminal(task, aid, target)
                 return
             if outcome:
                 if self.delta_continuation(task, stories, aid):
@@ -97,9 +103,22 @@ class HandoffMixin:
                 self.finish(task, aid, outcome)
                 return
             self.advisor_outcome(aid, target, state)
-            label = 'Failed' if target == 'failed' and self.sections[target] != self.sections['review'] else 'Review'
-            self.act('move', task, {'to': label, 'assignment': aid},
-                     lambda: self.asana.move(task, self.sections[target]))
+            self.move_terminal(task, aid, target)
+
+    def move_terminal(self, task, aid, target):
+        label = 'Failed' if target == 'failed' and self.sections[target] != self.sections['review'] else 'Review'
+        self.act('move', task, {'to': label, 'assignment': aid},
+                 lambda: self.asana.move(task, self.sections[target]))
+
+    def escalation_target(self, aid, held):
+        """`review` only for a genuine owner decision, else `failed`.
+
+        A decision is the agent's explicit HQ-Review, an owner review of a pushed branch when no integration was
+        requested, or a Recovery Advisor verdict of `owner_decision` that names
+        the prerequisite. A model or worker `owner_action` alone is a claim about a technical step (access, session,
+        quota, a manual run), not a decision: after recovery it is Failed with the precise blocker.
+        """
+        return 'review' if held or self.advisor_decision(aid) or self.branch_only_success(aid) else 'failed'
 
     def reconcile_unknown(self, task, stories, aid, claim):
         """None when the one non-mutating reconciliation continuation is queued, else the reason it is not.
@@ -108,8 +127,12 @@ class HandoffMixin:
         attempt for what they cannot establish. A run that is itself a continuation or recovery is not reconciled again.
         """
         try:
-            if re.search(r'-[ca]\d+$', self.assignment_view(aid)['assignment']['request_key']):
-                return 'a recovery or reconciliation already ran in this Ready move'
+            old = self.assignment_view(aid)['assignment']
+            # Only a run that was itself the non-mutating reconciliation (its newest note says the effects were
+            # UNKNOWN) is not reconciled again; an unrelated earlier recovery or continuation does not count.
+            tail = re.split(r'--- HQ recovery attempt ---|--- HQ automatic continuation ---', old.get('brief') or '')[-1]
+            if re.search(r'-[ca]\d+$', old['request_key']) and re.search(r'effects of (?:that run|the earlier attempt) are UNKNOWN', tail, re.I):
+                return 'the non-mutating reconciliation already ran for these unknown effects'
             return self.continue_assignment(aid, task, stories)
         except (AdapterError, KeyError, TypeError, ValueError) as error:
             return f'reconciliation could not be queued ({error.__class__.__name__})'

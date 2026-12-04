@@ -3,6 +3,8 @@ import base64
 import hashlib
 import json
 import os
+import shutil
+import sys
 from pathlib import Path
 import subprocess
 import tempfile
@@ -47,6 +49,15 @@ class GitDelivery(unittest.TestCase):
         (workdir / name).write_text(text)
         artifacts = wd.finish_workspace(workdir, info, self.assignment, 3, True)
         return workdir, artifacts
+
+    def test_prestart_quota_is_recognised_only_for_an_untouched_workspace(self):
+        workdir, info = self.worker.prepare_workspace(self.assignment, 3)
+        self.assertTrue(self.worker._untouched(workdir, info))
+        (workdir / 'a.md').write_text('x\n')
+        self.assertFalse(self.worker._untouched(workdir, info), 'an edit means work started')
+        git('add', '.', cwd=workdir)
+        git('commit', '--quiet', '-m', 'agent', cwd=workdir)
+        self.assertFalse(self.worker._untouched(workdir, info), 'a commit means work started')
 
     def test_agent_own_commit_is_delivered(self):
         workdir, info = self.worker.prepare_workspace(self.assignment, 3)
@@ -160,6 +171,28 @@ class GitDelivery(unittest.TestCase):
         self.assertIn('conflict', self.record(extra)['integration_error'])
         self.assertEqual(self.main(), before)
 
+    def test_pre_integration_lint_blocks_a_failing_candidate(self):
+        self.worker.pre_integration_check = True
+        self.skipTest('ruff not installed') if not (shutil.which('ruff') or subprocess.run([sys.executable, '-m', 'ruff', '--version'], capture_output=True).returncode == 0) else None
+        workdir, artifacts = self.task_branch('aihub/bad.py', 'import os\n')
+        before = self.main()
+        status, error, extra = self.deliver(workdir, artifacts)
+        self.assertEqual(status, 'failed')
+        self.assertIn('Pre-integration check failed', self.record(extra)['integration_error'])
+        self.assertIn('F401', self.record(extra)['integration_error'])
+        self.assertEqual(self.main(), before)
+
+    def test_pre_integration_check_is_off_by_default(self):
+        workdir, artifacts = self.task_branch('aihub/bad.py', 'import os\n')
+        self.assertEqual(self.deliver(workdir, artifacts)[:2], ('completed', None))
+
+    def test_pre_integration_lint_passes_a_clean_candidate(self):
+        self.worker.pre_integration_check = True
+        workdir, artifacts = self.task_branch('aihub/good.py', 'import os\n\nprint(os.name)\n')
+        status, error, extra = self.deliver(workdir, artifacts)
+        self.assertEqual((status, error), ('completed', None))
+        self.assertEqual(git('show', 'main:aihub/good.py', cwd=self.origin), 'import os\n\nprint(os.name)')
+
     def test_integrate_off_never_touches_main(self):
         workdir, artifacts = self.task_branch()
         before = self.main()
@@ -256,19 +289,45 @@ class GitDelivery(unittest.TestCase):
         self.assertEqual([d['name'] for d in record['deployments']], ['coordinator-test', 'hub-worker'])
         self.assertEqual(record['reused_from']['assignment'], 7)
 
-    def test_no_diff_continuation_without_trusted_predecessor_proof_fails(self):
-        def forged(docs):
-            docs['integration.json']['deployments'][1]['converging'] = True
-        cases = [lambda d: d['integration.json']['deployments'].pop(),  # target not covered
-                 forged,  # converging, not verified
-                 lambda d: d['integration.json']['deployments'][0]['deploy_proof'].update(deployed_sha='0' * 40),
-                 lambda d: d['integration.json'].update(deploy_error='x'),
+    def test_no_diff_continuation_with_untrusted_predecessor_chain_fails(self):
+        cases = [lambda d: d['integration.json'].update(deploy_error='x'),
+                 lambda d: d['integration.json'].update(integrated=False),
                  lambda d: d['delivery.json'].update(remote_verified=False)]
         for tweak in cases:
             with self.subTest(tweak=tweak):
                 self.setUp()
                 status, error, _ = self.deliver_again(*self.continuation(tweak))
                 self.assertEqual((status, error), ('failed', 'Requested deployment requires a verified Hub integration.'))
+
+    def test_no_diff_continuation_deploys_only_targets_the_verified_chain_left_undeployed(self):
+        """A577 -> A587 -> A641: main was integrated earlier but never deployed; a deploy-only run deploys it once."""
+        def forged(docs):
+            docs['integration.json']['deployments'][1]['converging'] = True
+        cases = [lambda d: d['integration.json']['deployments'].pop(), forged,
+                 lambda d: d['integration.json']['deployments'][0]['deploy_proof'].update(deployed_sha='0' * 40)]
+        for tweak in cases:
+            with self.subTest(tweak=tweak):
+                self.setUp()
+                workdir, artifacts = self.continuation(tweak)
+                before = self.main()
+                self.worker.deploy_hooks = {n: self.hook(f'echo {n} >> {self.tmp.name}/ran\n'
+                                                         'echo "{\\"deployed_sha\\": \\"$1\\", \\"acceptance\\": \\"ok\\"}"\n')
+                                            for n in ('coordinator-test', 'hub-worker')}
+                status, error, extra = self.worker.deliver(workdir, self.assignment, 4, artifacts)
+                self.assertEqual((status, error, self.main()), ('completed', None, before))
+                record = self.record(extra)
+                self.assertTrue(record['deployed'] and 'deploy_pending' not in record)
+                self.assertEqual(record['main_sha'], before)
+                self.assertEqual(len(record['deployments']), 2)
+
+    def test_deploy_only_continuation_refuses_when_main_moved_or_hook_fails(self):
+        workdir, artifacts = self.continuation(lambda d: d['integration.json']['deployments'].pop())
+        self.worker.deploy_hooks = {'coordinator-test': self.hook('exit 1\n'), 'hub-worker': self.hook('exit 1\n')}
+        status, error, extra = self.worker.deliver(workdir, self.assignment, 4, artifacts)
+        self.assertEqual((status, error), ('failed', 'Deployment or acceptance check failed; see integration.json.'))
+        self.assertFalse(self.record(extra)['deployed'])
+        self.other_commit('later.md', 'x\n')  # remote main is no longer the verified checkout head
+        self.assertEqual(self.deliver_again(workdir, artifacts)[0], 'failed')
 
     def test_fresh_or_unlinked_no_diff_deployment_request_still_fails(self):
         workdir, artifacts = self.continuation()

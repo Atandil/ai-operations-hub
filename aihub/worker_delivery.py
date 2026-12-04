@@ -131,7 +131,10 @@ class DeliveryMixin:
             proof = None if pushes else self.predecessor_proof(workdir, assignment, wanted['deploy'], delivery)
             if not proof:
                 return 'failed', 'Requested deployment requires a verified Hub integration.', []
-            return 'completed', None, [self._artifact('integration.json', json.dumps(proof, indent=2), 'application/json')]
+            error = self._deploy_all(proof, proof.pop('deploy_pending', []), assignment, proof['main_sha'])
+            if proof['deployments'] and not error and all(d['deployed'] for d in proof['deployments']):
+                proof.update(deployed=True, deploy_proof=proof['deployments'][-1].get('deploy_proof'))
+            return ('failed' if error else 'completed'), error, [self._artifact('integration.json', json.dumps(proof, indent=2), 'application/json')]
         if not hub and not pushes:
             return 'completed', None, []
         record = {'branch': delivery.get('branch'), 'head_commit': delivery.get('head_commit'), 'integrated': False,
@@ -145,27 +148,7 @@ class DeliveryMixin:
                 record['integration_error'] = f"{exc.__class__.__name__}: {(getattr(exc, 'stderr', None) or str(exc))[-300:]}"
                 error = 'Integration to private main blocked; see integration.json.'
         record['deployments'] = []
-        for name in ([] if error or not hub else wanted['deploy']):
-            hook = self.deploy_hooks.get(name)
-            if not hook and name in CONVERGING_HOOKS:
-                record['deployments'].append({'name': name, 'deployed': False, 'converging': True})
-                continue
-            if not hook:
-                record['deploy_error'] = f"No worker-side deploy hook named {name} is installed."
-                error = 'Deployment access missing; see integration.json.'
-                break
-            try:
-                self.require_authorization(f'deploy {name}')
-            except DeliveryFenced as exc:
-                record['deploy_error'] = str(exc)
-                error = 'Deployment not started: authorisation lost; see integration.json.'
-                break
-            result = dict(self.deploy(hook, assignment, record['main_sha']), name=name)
-            record['deployments'].append(result)
-            if not result['deployed']:
-                record['deploy_error'] = result.get('deploy_error')
-                error = 'Deployment or acceptance check failed; see integration.json.'
-                break
+        error = error or self._deploy_all(record, [] if error or not hub else wanted['deploy'], assignment, record.get('main_sha'))
         if record['deployments'] and not error and all(d['deployed'] for d in record['deployments']):
             record.update(deployed=True, deploy_proof=record['deployments'][-1].get('deploy_proof'))
         record['pushes'] = []
@@ -179,13 +162,37 @@ class DeliveryMixin:
         extra.append(self._artifact('integration.json', json.dumps(record, indent=2), 'application/json'))
         return ('failed' if error else 'completed'), error, extra
 
-    def predecessor_proof(self, workdir, assignment, deploy, delivery):
-        """integration.json for a no-diff continuation whose predecessor already verified exactly these targets, else None.
+    def _deploy_all(self, record, names, assignment, sha):
+        """Run each named deploy hook for exactly `sha`, appending to record['deployments']; the error string or None."""
+        for name in names:
+            hook = self.deploy_hooks.get(name)
+            if not hook and name in CONVERGING_HOOKS:
+                record['deployments'].append({'name': name, 'deployed': False, 'converging': True})
+                continue
+            if not hook:
+                record['deploy_error'] = f"No worker-side deploy hook named {name} is installed."
+                return 'Deployment access missing; see integration.json.'
+            try:
+                self.require_authorization(f'deploy {name}')
+            except DeliveryFenced as exc:
+                record['deploy_error'] = str(exc)
+                return 'Deployment not started: authorisation lost; see integration.json.'
+            result = dict(self.deploy(hook, assignment, sha), name=name)
+            record['deployments'].append(result)
+            if not result['deployed']:
+                record['deploy_error'] = result.get('deploy_error')
+                return 'Deployment or acceptance check failed; see integration.json.'
+        return None
 
-        Only the linked previous assignment of the same task counts (request_key `<previous>-c<id>`), with its own
-        trusted delivery.json/integration.json read from Coordinator by digest: branch pushed and read back, main merged
-        and read back, every requested deployment deployed (not converging) at that main SHA, which this checkout
-        contains. Nothing is merged or deployed again.
+    def predecessor_proof(self, workdir, assignment, deploy, delivery):
+        """integration.json for a no-diff continuation whose predecessor chain already verified the integration, else None.
+
+        Only the linked previous assignments of the same task count (request_key `<previous>-c<id>` or `-a<id>`; a no-diff
+        failed hop is walked past, at most 5), with the first trusted delivery.json/integration.json pair read from the
+        coordinator by digest: branch pushed and read back, main merged and read back, no error recorded. Requested targets
+        already `deployed` (not converging) at that main SHA are reused; the rest are listed in `deploy_pending` and deployed
+        by the caller for the verified checkout head, which must contain that main SHA and still be the remote main tip.
+        Nothing is merged or deployed twice.
         """
         prev = assignment.get('previous_assignment_id')
         if delivery.get('changed_files') or not prev:
@@ -193,17 +200,26 @@ class DeliveryMixin:
         def fetch(path):
             status, body = self.api.get(path)
             return body if status == 200 and isinstance(body, dict) else {}
+        key = assignment['request_key']
         try:
-            view = fetch(f'/v1/worker/assignments/{prev}')
-            old = view['assignment']
-            if (str(old['task_id']) != str(assignment['task_id']) or int(old['id']) != int(prev)
-                    or assignment['request_key'] != f"{old['request_key']}-c{prev}"):
+            for _ in range(5):
+                view = fetch(f'/v1/worker/assignments/{prev}')
+                old = view['assignment']
+                if (str(old['task_id']) != str(assignment['task_id']) or int(old['id']) != int(prev)
+                        or key not in (f"{old['request_key']}-c{prev}", f"{old['request_key']}-a{prev}")):
+                    return None
+                found = {}
+                for meta in view['artifacts']:
+                    if meta['name'] in ('integration.json', 'delivery.json'):
+                        found[meta['name']] = max(found.get(meta['name'], meta), meta, key=lambda m: int(m['id']))
+                if len(found) == 2:
+                    break
+                key, prev = old['request_key'], old.get('previous_assignment_id')  # no pair here: look one hop back
+                if not prev:
+                    return None
+            else:
                 return None
-            found = {}
-            for meta in view['artifacts']:
-                if meta['name'] in ('integration.json', 'delivery.json'):
-                    found[meta['name']] = max(found.get(meta['name'], meta), meta, key=lambda m: int(m['id']))
-            if len(found) != 2 or found['integration.json']['attempt_id'] != found['delivery.json']['attempt_id']:
+            if found['integration.json']['attempt_id'] != found['delivery.json']['attempt_id']:
                 return None
             docs = {}
             for name, meta in found.items():
@@ -220,17 +236,24 @@ class DeliveryMixin:
                     or old_delivery.get('head_commit') != merged.get('head_commit')
                     or not merged.get('integrated') or not merged.get('remote_main_verified')
                     or any(merged.get(k) for k in ('integration_error', 'deploy_error', 'push_error'))
-                    or not re.fullmatch(r'[0-9a-f]{40}', main) or any(name not in done for name in deploy)
+                    or not re.fullmatch(r'[0-9a-f]{40}', main)
                     or any(not d.get('deployed') and not d.get('converging') for d in merged['deployments'])):
                 return None
-            if subprocess.run(['git', 'merge-base', '--is-ancestor', main, delivery['head_commit']], cwd=workdir).returncode:
+            head = delivery['head_commit']
+            if subprocess.run(['git', 'merge-base', '--is-ancestor', main, head], cwd=workdir).returncode:
                 return None
-        except (KeyError, ValueError, TypeError, AttributeError, TransportError):
+            pending = [name for name in deploy if name not in done]
+            if pending:  # deploy only what the verified chain leaves undeployed, and only the live remote main tip
+                tip = self._git('ls-remote', 'origin', 'refs/heads/main', cwd=workdir).split()
+                if not tip or tip[0] != head:
+                    return None
+                main = head
+        except (KeyError, ValueError, TypeError, AttributeError, TransportError, subprocess.SubprocessError):
             return None
-        return {'branch': delivery.get('branch'), 'head_commit': delivery.get('head_commit'), 'integrated': True,
-                'remote_main_verified': True, 'main_sha': main, 'idempotent': True, 'deployed': True,
-                'deploy_requested': deploy, 'deployments': [done[name] for name in deploy], 'pushes': [],
-                'deploy_proof': done[deploy[-1]].get('deploy_proof'),
+        return {'branch': delivery.get('branch'), 'head_commit': head, 'integrated': True,
+                'remote_main_verified': True, 'main_sha': main, 'idempotent': True, 'deployed': not pending,
+                'deploy_requested': deploy, 'deployments': [done[name] for name in deploy if name in done], 'pushes': [],
+                'deploy_pending': pending, 'deploy_proof': done[deploy[-1]].get('deploy_proof') if not pending else None,
                 'reused_from': {'assignment': int(prev), 'attempt': found['integration.json']['attempt_id'],
                                 'integration_artifact': found['integration.json']['id'],
                                 'sha256': found['integration.json']['sha256']}}
@@ -288,6 +311,28 @@ class DeliveryMixin:
             subprocess.run(['git', 'worktree', 'prune'], cwd=cache, capture_output=True)
             shutil.rmtree(scratch, ignore_errors=True)
 
+    def check_candidate(self, tree, files, timeout=180):
+        """Pre-integration gate on the actual merge tree (current main + this change): Ruff with the repo's ruff.toml
+        on the changed Python files, then the changed tests/test_*.py modules. Nothing is pushed on failure; the
+        error is bounded and actionable, and the normal continuation fixes it. Opt-in (`--pre-integration-check`); the
+        lint step is skipped (noted on stderr) when ruff is absent."""
+        py = [f for f in files if f.endswith('.py') and (tree / f).exists()]
+        if not py or not getattr(self, 'pre_integration_check', False):
+            return
+        ruff = [shutil.which('ruff')] if shutil.which('ruff') else [sys.executable, '-m', 'ruff']
+        mods = [f'tests.{Path(f).stem}' for f in py if re.fullmatch(r'tests/test_\w+\.py', f)]
+        for cmd in ([*ruff, 'check', *py], *([[sys.executable, '-m', 'unittest', *mods]] if mods else [])):
+            try:
+                run = subprocess.run(cmd, cwd=tree, capture_output=True, text=True, timeout=timeout)
+            except subprocess.TimeoutExpired:
+                raise dispatch.Error(f'Pre-integration check timed out: {cmd[-1]}; no change pushed') from None
+            out = (run.stdout + run.stderr).strip()
+            if run.returncode and 'No module named ruff' in out:
+                print('pre-integration lint skipped: ruff not installed', file=sys.stderr)
+                continue
+            if run.returncode:
+                raise dispatch.Error(f'Pre-integration check failed on the merge with current main; no change pushed:\n{out[-1200:]}')
+
     def integrate(self, workdir, assignment, attempt, delivery):
         """Merge the verified task branch into origin/main without force; read main back from the remote."""
         branch, head, base = delivery['branch'], delivery['head_commit'], delivery['base_commit']
@@ -319,6 +364,7 @@ class DeliveryMixin:
                     self._git('reset', '--hard', '--quiet', cwd=tree)
                     raise dispatch.Error('Merge conflict with current main; no change pushed') from exc
                 merged = self._git('rev-parse', 'HEAD', cwd=tree)
+                self.check_candidate(tree, files)
                 try:
                     self.require_authorization('main integration push')
                     self._git('push', '--quiet', 'origin', f'{merged}:refs/heads/main', cwd=tree)

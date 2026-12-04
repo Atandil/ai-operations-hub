@@ -12,6 +12,8 @@ In the creator’s broader operational architecture, n8n connects services and h
 - **Coordinates workers:** leases, fencing and idempotent assignments protect against duplicate execution; uncertain outcomes require reconciliation.
 - **Runs coding agents:** workers use authenticated Claude Code or Codex CLIs, with optional capability-based routing.
 - **Delivers and records results:** workers commit and push changes, read back delivery, and retain reports, patches, metrics and digests. Optional integration and deployment hooks are configured by the operator.
+- **Keeps Review for decisions:** only a genuine owner decision (`HQ-Review`, an Advisor-confirmed decision, or a pushed branch awaiting a check) reaches Review; technical stops end in Failed with the precise blocker.
+- **Stops on request:** an emergency stop (`--stop`, or a drag to Planning) cancels active work, keeps reports and partial effects, and prevents continuation or delivery.
 - **Supports recovery:** a task that stops with progress is continued once per distinct error, unknown effects are reconciled rather than replayed, and an optional Recovery Advisor can propose a bounded recovery attempt or metadata repair; its advice is validated before use.
 - **Runs with one provider:** the minimal setup needs one logged-in agent CLI, Git and Docker Compose. The Advisor, OpenRouter, Groq, Copilot and n8n are optional; see [Providers](docs/PROVIDERS.md#minimal-setup).
 
@@ -51,7 +53,7 @@ The optional Scheduler, deploy hooks and provider integrations need configuratio
 
 ## Documentation
 
-[Architecture](docs/ARCHITECTURE.md) · [Configuration](docs/CONFIGURATION.md) · [Security](docs/SECURITY.md) · [Providers](docs/PROVIDERS.md) · [Worked example](docs/EXAMPLE.md) · [Operations](docs/OPERATIONS.md) · [Worker signals](docs/WORKER_SIGNALS.md) · [Scope and deployment](docs/SCOPE.md)
+[Architecture](docs/ARCHITECTURE.md) · [Configuration](docs/CONFIGURATION.md) · [Security](docs/SECURITY.md) · [Providers](docs/PROVIDERS.md) · [Worked example](docs/EXAMPLE.md) · [Operations](docs/OPERATIONS.md) · [Worker signals](docs/WORKER_SIGNALS.md) · [Scope and deployment](docs/SCOPE.md) · [Changelog](CHANGELOG.md)
 
 ## Licence
 

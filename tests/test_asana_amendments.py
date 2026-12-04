@@ -208,7 +208,7 @@ class AmendmentTests(unittest.TestCase):
                                                       'pending': ['rest'], 'effects': 'none'})
         self.finish(2)
         self.assertEqual(len(self.posts), 1)
-        self.asana.move.assert_called_once_with('t', 'v')
+        self.asana.move.assert_called_once_with('t', 'f')
 
     def test_unknown_effects_continue_as_one_non_mutating_reconciliation_carrying_the_amendment(self):
         self.report = 'x\nHQ-Outcome: ' + json.dumps({'status': 'incomplete', 'error': 'e', 'completed': ['s'],
@@ -219,6 +219,38 @@ class AmendmentTests(unittest.TestCase):
         self.assertIn('Also B.', self.posts[0]['brief'])
         self.assertIn('never replay a commit', self.posts[0]['brief'])
         self.assertNotIn('Treat Completed as verified', self.posts[0]['brief'])
+
+
+class ReconcileUnknownGuardTests(unittest.TestCase):
+    """handoff.reconcile_unknown: only a reconciliation of the same unknown effects is not repeated."""
+
+    def stub(self, key, brief):
+        from aihub.asana.handoff import HandoffMixin
+        a = Mock()
+        a.assignment_view.return_value = {'assignment': {'request_key': key, 'brief': brief}}
+        a.continue_assignment.return_value = None
+        return a, HandoffMixin.reconcile_unknown
+
+    def test_prior_unrelated_recovery_does_not_block_first_reconciliation(self):
+        for key, brief in (('asana:t:ready:s1', 'scope'),
+                           ('asana:t:ready:s1-c1', 'scope\n\n--- HQ automatic continuation ---\nContinuation of assignment 1. Treat Completed as verified'),
+                           ('asana:t:ready:s1-a1', 'scope\n\n--- HQ recovery attempt ---\nUse a batch script.')):
+            a, fn = self.stub(key, brief)
+            self.assertIsNone(fn(a, 't', [], 2, {}), key)
+            a.continue_assignment.assert_called_once()
+
+    def test_same_unknown_effects_are_reconciled_once(self):
+        for key, brief in (('asana:t:ready:s1-c1', 'scope\n\n--- HQ automatic continuation ---\nThe effects of that run are UNKNOWN: first'),
+                           ('asana:t:ready:s1-a1', 'scope\n\n--- HQ recovery attempt ---\nEffects of the earlier attempt are UNKNOWN: use only')):
+            a, fn = self.stub(key, brief)
+            self.assertIn('already ran', fn(a, 't', [], 2, {}))
+            a.continue_assignment.assert_not_called()
+
+    def test_reconciliation_then_unrelated_recovery_then_new_unknown_is_reconciled(self):
+        brief = ('scope\n\n--- HQ automatic continuation ---\nThe effects of that run are UNKNOWN\n'
+                 '\n\n--- HQ recovery attempt ---\nRecovery for a different error: use a batch script.')
+        a, fn = self.stub('asana:t:ready:s1-c1-a2', brief)
+        self.assertIsNone(fn(a, 't', [], 3, {}))
 
 
 if __name__ == '__main__':

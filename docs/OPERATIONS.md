@@ -6,6 +6,10 @@
 coordinator is safe: workers keep their spool and deliver on return; adapter cycles fail without side effects.
 Re-running `up` re-runs init, which preserves data and secrets.
 
+## Emergency stop
+
+`python3 -m aihub.asana_adapter --config /etc/ai-ops-hub/adapter.json --stop <task-gid|all|status>`, or drag the task to Planning in Asana. Queued work is cancelled at once; a running agent is stopped at its next heartbeat (about 30 s, lease self-fence within 120 s) and its Git delivery is skipped. Reports and changes already made are kept. An assignment with unknown effects is never touched: reconcile it. To run the task again, move it to Ready.
+
 ## Backup and restore
 
 Back up **both** and keep them together: (1) the database (`docker compose exec db pg_dump -U hub_admin hub >

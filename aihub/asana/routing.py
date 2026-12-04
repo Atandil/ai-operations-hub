@@ -150,6 +150,14 @@ class RoutingMixin:
                                   + ' or ssh:<host>:<account>, sudo:<host>:<target>[:<scope>], repo:<name>, '
                                   'runtime:python|php:<major.minor> (lowercase).')
             requirements = list(dict.fromkeys(requirements + labels))
+        # Trusted site metadata (adapter config `site_requirements`: {"host": "ssh:<host>:<account>"}) routes a task that
+        # names the site to a worker offering its access from the start; skipped when no worker can satisfy the full set.
+        text = f"{info.get('name') or ''}\n{info.get('notes') or ''}".lower()
+        for host, label in (self.config.get('site_requirements') or {}).items():
+            if (str(host).lower() in text and label == registry.canonical_capability(label)
+                    and not registry.capability_satisfied(label, requirements)
+                    and self.workers_listed() and self.capability_gap(requirements + [label]) is None):
+                requirements.append(label)
         if executor:
             requirements = list(dict.fromkeys(requirements + [f'executor:{executor}']))
         if job:
@@ -165,6 +173,11 @@ class RoutingMixin:
                          '(follow AGENTS.md; report missing execution capabilities for a scoped handoff).')
         return {'providers': providers, 'access': 'workspace-write' if access == 'live-change' else access,
                 'requirements': requirements, 'line': lines, 'normalised': normalised}
+
+    def workers_listed(self):
+        """True when the coordinator lists registered workers (so a capability gap check is meaningful, not skipped)."""
+        status, reply = self.hub_call('GET', '/v1/workers')
+        return status == 200 and bool(reply.get('workers'))
 
     def dependency_sources(self, info):
         """Latest successful HQ results unblock work independently of Asana completion."""

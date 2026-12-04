@@ -52,7 +52,9 @@ Recovery Advisor uses a distinct model relay: the operational installation prefe
    `HQ-Integrate` it squash-merges to `main` and reads `main` back (`integration.json`). The fencing token is
    re-validated before every push.
 6. The adapter reads trusted receipts and an `HQ-Outcome` claim. Verified success moves the task to the accepted
-   outcome; anything unverified, held, or ambiguous goes to **Review**; genuine failures go to **Failed**.
+   outcome. **Review** is only for a genuine owner decision (an agent's `HQ-Review`, an Advisor-confirmed decision, or a
+   pushed branch awaiting a check when no integration was requested); every technical stop (missing access, quota,
+   failed validation, an unverified `owner_action`, unresolved unknown effects) ends **Failed** with the precise blocker.
    An exit code of 0 alone never closes a task.
 
 ## Task flow
@@ -84,6 +86,9 @@ sequenceDiagram
 | Continuation | One per distinct `error` key, from the original brief; unknown effects get a non-mutating reconciliation instead of a replay. | Implemented, offline-tested |
 | Metadata repair | An unambiguous format error in an `HQ-Worker`, `HQ-Agent` or `HQ-Access` value (such as trailing prose) is repaired deterministically; only a registered value can result and scope is unchanged. With the advisor enabled, it may propose the value, validated in code. | Implemented; advisor part optional |
 | Recovery Advisor | Consulted only before an otherwise imminent Review or Failed move. It treats `owner_action` and `HQ-Review` as claims to challenge and, on verbatim evidence of an owner-free route, queues at most one linked recovery attempt per distinct error, preferring a different method. It never waives acceptance or `HQ-Approval`. | Optional, **disabled by default**; tested with fixtures, no live relay |
+| Capability routing | A pin or `ssh:` requirement that no registered worker can ever offer parks the task with one comment instead of running elsewhere; a continuation reroutes once on a conclusive gap (canonical `needs`, or a canonical label named in the outcome's evidence that a worker offers). The same error on a newly validated route is a different method. Routing only, never a grant. | Implemented, offline-tested; `site_requirements` optional |
+| Emergency stop | `--stop <task\|all\|status>` or a drag to Planning cancels active assignments: queued work ends at once, a leased attempt stops at its next heartbeat and skips Git delivery. Reports and partial effects are kept; unknown effects are never touched; no continuation, recovery or dispatch follows until a new Ready move. | Implemented, tested against the PHP coordinator |
+| No-change delivery proof | A continuation with no diff reuses the first trusted `delivery.json` / `integration.json` pair of its linked chain (at most five hops) and deploys only targets not yet deployed at that main SHA, once, for the verified head. | Implemented, offline-tested |
 | Scheduler | Owner-approved definitions create bounded work through the same Ready path. | Optional; needs `scheduler_state` |
 
 When the Recovery Advisor is disabled, absent or has no relay configured, the adapter takes the ordinary path and the Review comment is unchanged.
@@ -99,8 +104,10 @@ When the Recovery Advisor is disabled, absent or has no relay configured, the ad
 | Stale worker after lease loss | Fencing token rejected on heartbeat, upload and delivery; the agent process group is killed. |
 | Coordinator unreachable | Results stay in the worker's spool (`state/pending`) and are delivered when it returns. |
 | Quota / rate limit | Recorded as provider state; assignment waits or routes to another provider if the brief allows. With one provider, it waits. |
-| Incomplete run with progress | One automatic continuation per distinct reported `error`; a repeated error, no progress, `owner_action` or `HQ-Review` goes to Review. |
-| Unknown effects | One linked, non-mutating reconciliation under the same authorisation; nothing is replayed. A second one in the chain goes to Review. |
+| Incomplete run with progress | One automatic continuation per distinct reported `error`. A repeated identical error on the same route, or no progress, ends Failed with the blocker; `HQ-Review` (a genuine decision) goes to Review. `owner_action` is an unverified claim and is Failed if no authorised route resolves it. |
+| Unknown effects | One linked, non-mutating reconciliation under the same authorisation, even after an unrelated earlier recovery; nothing is replayed and never a second one for the same unknown effects. Unresolved, the task ends Failed; a new Ready move re-arms it. |
+| Owner stop | Active assignments are cancelled and the coordinator refuses a new one for the task while an older attempt is still stopping (`409 stop_pending`). A report arriving after the stop ends `cancelled` with the report kept. |
+| Provider quota at start | A quota error within a minute of start on an untouched workspace is reported `not_started`: the authorisation is not spent. |
 
 ## Data model
 
@@ -112,6 +119,6 @@ database holds coordination and evidence, not a competing queue.
 ## API surface
 
 `GET /health` · `/v1/tasks`, `/v1/tasks/{id}`, `/v1/tasks/{id}/reports`, `/v1/reports/{id}` ·
-`POST /v1/assignments`, `GET /v1/assignments/{id}`, `POST /v1/assignments/{id}/cancel|reconcile`,
+`POST /v1/assignments` (`409 stop_pending` while an older attempt of the task is stopping), `GET /v1/assignments/{id}`, `POST /v1/assignments/{id}/cancel|reconcile` (cancel is idempotent),
 `GET /v1/artifacts/{id}`, `GET /v1/workers` (HQ token) · `POST /v1/worker/register|providers|claim`,
 `/v1/worker/attempts/{id}/heartbeat|artifacts|complete` (worker token). Neither token works on the other's routes.

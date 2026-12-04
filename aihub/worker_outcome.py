@@ -51,6 +51,9 @@ PUSH_KEYS = {'repo': r'[a-z0-9][a-z0-9._-]{0,63}', 'ref': r'[A-Za-z0-9][A-Za-z0-
              'sha': r'[0-9a-f]{40}', 'from': r'/[^\0\n]{1,400}'}
 
 
+BARE_DELIVERY = ('integrate', 'integrate main', 'main')  # the unambiguous bare forms of {"integrate":"main"}
+
+
 def parse_delivery(text):
     """Last `HQ-Delivery: {json}` line of the final report, or None.
 
@@ -60,8 +63,9 @@ def parse_delivery(text):
     found = None
     for line in (text or '').splitlines():
         if line.startswith('HQ-Delivery:'):
+            raw = line.partition(':')[2]
             try:
-                found = json.loads(line.partition(':')[2])
+                found = {'integrate': 'main'} if raw.strip().lower() in BARE_DELIVERY else json.loads(raw)
             except ValueError:
                 found = None
     if not isinstance(found, dict):
