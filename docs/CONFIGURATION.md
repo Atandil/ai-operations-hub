@@ -31,10 +31,11 @@ deployment terminate TLS in a reverse proxy, set `HUB_TRUSTED_PROXY=1` (and remo
 | `people_file` | no | Defaults to `config/people.json`, else `config/people.example.json`. |
 | `defaults` | no | `providers`, `access`, `requirements`, `timeout_seconds`. |
 | `scheduler_state` | no | SQLite path; enables the Scheduler. |
+| `site_requirements` | no | `{"host": "ssh:<host>:<account>"}`. A task naming the host is routed from the start to a worker that offers that access; ignored when no worker can satisfy the full set. |
 | `recovery_advisor` | no | Off by default; see [Recovery Advisor](#recovery-advisor-optional). |
 
 Run one cycle: `python3 -m aihub.asana_adapter --config /etc/ai-ops-hub/adapter.json [--dry-run]`.
-`--dry-run` reads Asana and the coordinator and prints planned actions without writing. systemd templates are in
+`--dry-run` reads Asana and the coordinator and prints planned actions without writing. `--stop <task-gid|all|status>` is the owner emergency stop (a Planning section is needed to park the task; `status` only reports): it cancels active assignments and prints one summary. Without a `Failed` section, technical stops use Review. systemd templates are in
 `deploy/systemd/`.
 
 Task directives (one per line in the task notes): `HQ-Agent: auto|claude|codex`, `HQ-Agent-Strict`,
@@ -66,7 +67,8 @@ python3 -m aihub.worker_client --url https://hub.example.org --token-file /etc/a
 
 `--check` prints local readiness (CLI versions, login state, repo) with no network use. One invocation is one poll
 cycle; run it from a timer (`deploy/systemd/`). Opt-in switches: `--agent-shell` (let Claude run shell commands),
-`--deploy-hook NAME=PATH`, `--github-token-file`, `--advertise-ssh-config`,
+`--deploy-hook NAME=PATH`, `--pre-integration-check` (before merging to main, run Ruff if installed and the changed `tests/test_*.py` modules on the merge tree),
+`--github-token-file`, `--advertise-ssh-config`,
 `--allow-loopback-http` (loopback only). Install the agent CLI and log in **as the worker user** first; Hub never
 copies or reads CLI credentials.
 

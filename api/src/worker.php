@@ -482,6 +482,14 @@ function worker_complete(PDO $pdo, string $key, string $workerId, string $attemp
             : ['unknown', 'Quota interruption during a write-capable run; reconcile workspace before any new attempt.', null],
     };
     if ($outcome === 'cancelled') $error = $error ?? 'Cancelled at owner request.';
+    // A stop outranks a finishing run: the report and artifacts below are kept (partial effects stay readable), but the
+    // assignment ends `cancelled`, so nothing continues, recovers, integrates or completes it. Unknown effects stay unknown.
+    $stopped = pgbool($row['cancel_requested']) && $next !== 'cancelled' && $next !== 'unknown';
+    if ($stopped) {
+        $next = 'cancelled';
+        $reason = 'Stopped at owner request; the attempt ended ' . $outcome . ' after the stop and its report is kept.';
+        $recheck = null;
+    }
     $summary = $summary ?? ($error ?? $outcome);
 
     $q = $pdo->prepare("UPDATE hub.task_attempts SET status=?, finished_at=clock_timestamp(), exit_code=?,
@@ -521,7 +529,7 @@ function worker_complete(PDO $pdo, string $key, string $workerId, string $attemp
     }
     $pdo->prepare("UPDATE hub.assignments SET state=?, state_reason=?, recheck_after=?, fencing_token=NULL,
         lease_expires_at=NULL, worker_id=" . ($rerouted ? 'NULL, claim_request_id=NULL' : 'worker_id') . ",
-        cancel_requested=false, updated_at=clock_timestamp() WHERE id=?")
+        cancel_requested=" . ($stopped ? 'true' : 'false') . ", updated_at=clock_timestamp() WHERE id=?")
         ->execute([$next, $reason, $recheck, $row['id']]);
     $pdo->prepare('INSERT INTO hub.worker_submissions (submission_key, attempt_id, body_sha256, report_id, assignment_state)
         VALUES (?,?,?,?,?)')->execute([$submission, $attemptId, $bodySha, $reportId, $next]);
@@ -566,6 +574,15 @@ function assignment_routes(PDO $pdo, string $method, string $path): void
             if (!$prior || (int)$prior['task_id'] !== $taskId) { $pdo->rollBack(); respond(404, ['error' => 'previous_assignment_not_found']); }
             if ($prior['state'] === 'unknown') { $pdo->rollBack(); respond(409, ['error' => 'reconcile_required']); }
             if (in_array($prior['state'], ['queued', 'deferred', 'leased'], true)) { $pdo->rollBack(); respond(409, ['error' => 'previous_assignment_active']); }
+        }
+        $q = $pdo->prepare('SELECT 1 FROM hub.assignments WHERE request_key=?');
+        $q->execute([$requestKey]);
+        if ($q->fetchColumn() === false) {
+            // Stop pending: an older attempt of this task was told to stop and has not ended yet; no new work is queued.
+            sweep_leases($pdo);
+            $q = $pdo->prepare("SELECT 1 FROM hub.assignments WHERE task_id=? AND state='leased' AND cancel_requested");
+            $q->execute([$taskId]);
+            if ($q->fetchColumn()) { $pdo->rollBack(); respond(409, ['error' => 'stop_pending']); }
         }
         $q = $pdo->prepare("INSERT INTO hub.assignments (request_key, task_id, brief, brief_sha256, providers, requirements,
             access, timeout_seconds, not_before, previous_assignment_id)
@@ -648,6 +665,8 @@ function assignment_routes(PDO $pdo, string $method, string $path): void
                 $state = 'cancelled';
             } elseif ($state === 'leased') {
                 $pdo->prepare('UPDATE hub.assignments SET cancel_requested=true, updated_at=clock_timestamp() WHERE id=?')->execute([$id]);
+            } elseif ($state === 'cancelled') {
+                // Idempotent: a repeated stop is a no-op.
             } else {
                 $pdo->rollBack();
                 respond(409, ['error' => $state === 'unknown' ? 'reconcile_required' : 'assignment_finalised']);

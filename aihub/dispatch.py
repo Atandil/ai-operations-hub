@@ -33,7 +33,9 @@ def rules(write):
         "retry) before giving up. Continue actionable authorized work until finished or a real impediment prevents it; "
         "remaining scope alone is not an impediment. Never stop for a missing capability label or approval; "
         "just attempt the operation. "
-        "Use HQ-Review only when the owner must decide something you cannot (ambiguous scope, data loss, cost).",
+        "Use HQ-Review only for a business, authorisation or risk decision the owner has not already made "
+        "(ambiguous scope, data loss, cost); put the exact question, the options and your recommendation in its reason. "
+        "A failing tool, session, quota or missing access is never a decision.",
         "For authorized delivery or requested follow-ups, use HQ-Delivery, HQ-Follow-Up or HQ-Planning-Update. "
         "The final-message signals are described in docs/WORKER_SIGNALS.md of the Hub repository.",
         "End the final message with one HQ-Outcome line; exit code 0 alone never closes the task. Done and checked "
@@ -42,9 +44,11 @@ def rules(write):
         "\"pending\":[...],\"effects\":\"none|known|unknown\"}. Name the concrete evidenced cause, "
         "not unfinished scope; do not invent a cause. When the next step needs something only the owner can do "
         "(an account action, a licence, a key, a check in a browser or UI they hold, an approval), add "
-        "\"owner_action\":\"<that action, one line>\": the task then goes straight to the owner. Otherwise one "
-        "automatic continuation per Ready move resumes from Pending. If this worker lacks a capability another "
-        "worker has, add \"needs\":[\"<canonical label, e.g. ssh:host:account>\"] (a JSON list, never a string).",
+        "\"owner_action\":\"<that action, one line>\": the Hub treats it as an unverified claim, tries the "
+        "authorised routes first and, if none works, the task ends Failed with that exact blocker (Review is only for HQ-Review decisions). "
+        "Otherwise one automatic continuation per distinct error resumes from Pending. If this worker lacks a capability another "
+        "worker has, add \"needs\":[\"<canonical label, e.g. ssh:host:account>\"] (a JSON list, never a string). A denied or missing ssh/sudo/api access is a `needs` label, "
+        "not an owner_action.",
     ]
 
 

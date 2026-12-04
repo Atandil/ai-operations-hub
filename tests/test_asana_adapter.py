@@ -124,6 +124,23 @@ class WorkflowTests(unittest.TestCase):
         self.adapter.assignments = Mock(return_value=[{'id': 1, 'state': 'completed'}])
         self.adapter.attempt_artifacts = Mock(return_value=({}, {'report.md': (None, b'HQ-Outcome: {"status":"success"}')}))
 
+    def test_bare_hq_delivery_integrate_is_not_malformed_evidence(self):
+        """A596: `HQ-Delivery: integrate` (bare word) was integrated by the wrapper but failed completion as 'malformed'."""
+        delivery = {'committed': True, 'pushed': True, 'remote_verified': True, 'changed_files': ['a']}
+        merged = {'integrated': True, 'remote_main_verified': True, 'main_sha': 'a' * 40, 'deployments': [], 'pushes': []}
+
+        def check(line):
+            self.adapter.__dict__.pop('_artifact_cache', None)
+            self.adapter.attempt_artifacts = lambda a: ({}, {
+                'report.md': (None, (line + '\nHQ-Outcome: {"status":"success"}').encode()),
+                'delivery.json': ({'id': 1}, json.dumps(delivery).encode()),
+                'integration.json': ({'id': 2}, json.dumps(merged).encode())})
+            return self.adapter.completion_error(1)
+        for line in ('HQ-Delivery: integrate', 'HQ-Delivery: integrate main', 'HQ-Delivery: {"integrate":"main"}'):
+            self.assertIsNone(check(line), line)
+        self.assertIn('not valid JSON', check('HQ-Delivery: push the thing'))  # actionable, names the line
+        self.assertIn('push the thing', check('HQ-Delivery: push the thing'))
+
     def test_running_names_actual_worker_and_agent_once(self):
         self.hub.call.return_value = (200, {'attempts': [
             {'attempt_id': 7, 'worker': 'worker-2', 'provider': 'codex'}]})
@@ -143,14 +160,17 @@ class WorkflowTests(unittest.TestCase):
                 {'id': 7, 'state': 'unknown', 'request_key': 'asana:13:ready:s1'},
                 {'id': 8, 'state': 'queued', 'request_key': 'asana:14:ready:s1'}]
         tasks = {'11': {'memberships': [{'project': {'gid': 'p'}, 'section': {'gid': 'v'}}]},
+                 '13': {'memberships': [{'project': {'gid': 'p'}, 'section': {'gid': 'v'}}]},
                  '14': {'memberships': [{'project': {'gid': 'q'}, 'section': {'gid': 'v'}}]}}
         self.asana.task.side_effect = lambda gid: tasks[gid]
         self.hub.call.side_effect = lambda m, path, body=None: (200, {'assignments': rows}) if m == 'GET' else (200, {})
         self.adapter.cancel_moved({'12'})
         posts = [c.args[1] for c in self.hub.call.call_args_list if c.args[0] == 'POST']
         self.assertEqual(posts, ['/v1/assignments/5/cancel'])
-        self.assertIn('[hq-a5:cancelled]', self.asana.comment.call_args.args[1])
-        self.assertIn('moved to Review', self.asana.comment.call_args.args[1])
+        comments = [c.args[1] for c in self.asana.comment.call_args_list]
+        self.assertIn('[hq-a5:cancelled]', comments[0])
+        self.assertIn('moved to Review', comments[0])
+        self.assertIn('[hq-a7:stop-unknown]', comments[1])  # unknown effects: reported, never cancelled or replayed
         # A failed section listing this cycle never reads as "moved away".
         self.hub.call.reset_mock()
         self.adapter.errors = [{'section': 'running', 'error': 'x'}]
@@ -159,11 +179,12 @@ class WorkflowTests(unittest.TestCase):
 
     def test_failure_routes_and_quota_unknown_safety(self):
         self.adapter.review = Mock()
+        self.asana.task.return_value['memberships'][0]['section']['gid'] = 'run'
         self.hub.call.return_value = (200, {'assignment': {'state': 'deferred', 'brief': 'Original scope'}})
         for state, reason, target in [('failed', 'Content acceptance failed', 'f'),
-                                     ('failed', 'Quota exhausted after launch', 'v'),
-                                     ('unknown', 'Lease expired', 'v'),
-                                     ('completed', None, 'v'), ('deferred', 'rate limit', None)]:
+                                     ('failed', 'Quota exhausted after launch', 'f'),
+                                     ('unknown', 'Lease expired', 'f'),
+                                     ('completed', None, 'f'), ('deferred', 'rate limit', None)]:
             with self.subTest(state=state, reason=reason):
                 self.asana.move.reset_mock()
                 self.asana.comment.reset_mock()
@@ -639,15 +660,15 @@ class ContinuationTests(unittest.TestCase):
         self.assertTrue(self.run_attempt(101, self.incomplete('deploy hook timeout', ['step 1', 'step 2'])))
         self.assertEqual(self.created[-1]['request_key'], 'asana:t:ready:s1-c1-c101')
         self.assertFalse(self.run_attempt(102, self.incomplete('pytest import error', ['step 1', 'step 2'])))
-        self.asana.move.assert_called_once_with('t', 'v')
+        self.asana.move.assert_called_once_with('t', 'f')
         self.assertIn('already continued', self.adapter.review.call_args.args[4][-1])
 
-    def test_owner_action_goes_straight_to_review(self):
+    def test_technical_owner_action_is_failed_not_review(self):
         report = 'x\nHQ-Outcome: ' + json.dumps({'status': 'incomplete', 'error': 'pixel id missing', 'completed': ['s'],
                                                   'pending': ['p'], 'effects': 'known',
                                                   'owner_action': 'Create the Pixel ID in Ads Manager'})
         self.assertFalse(self.run_attempt(1, report))
-        self.asana.move.assert_called_once_with('t', 'v')
+        self.asana.move.assert_called_once_with('t', 'f')
         extra = self.adapter.review.call_args.args[4]
         self.assertEqual(extra[0], 'Your action: Create the Pixel ID in Ads Manager')
         self.assertIn('owner action needed', extra[1])
@@ -685,7 +706,8 @@ class ContinuationTests(unittest.TestCase):
         for n, report in enumerate(cases, 2):
             with self.subTest(report=report[-60:]):
                 self.assertFalse(self.run_attempt(n, report))
-                self.asana.move.assert_called_once_with('t', 'v')
+                # Only the agent's explicit HQ-Review is a decision; every technical stop is Failed.
+                self.asana.move.assert_called_once_with('t', 'v' if 'HQ-Review' in report else 'f')
         self.assertEqual(self.adapter.review.call_args_list[2].args[3], 'completed')  # HQ-Review is not "incomplete"
 
     def test_success_claim_closes_and_post_retry_is_idempotent(self):
@@ -698,7 +720,7 @@ class ContinuationTests(unittest.TestCase):
                                                          'integration.json': (None, failed.encode())})
         self.asana.move.reset_mock()
         self.adapter.sync('t', 'running', self.stories, {'id': 2, 'state': 'completed'})
-        self.asana.move.assert_called_once_with('t', 'v')
+        self.asana.move.assert_called_once_with('t', 'f')
         self.assertEqual(self.adapter.review.call_args.args[3], 'completed')
         self.assertEqual(self.created, [])
         # A Coordinator failure after the allowance marker is recorded retries the same continuation, not a "recurrence".
@@ -758,7 +780,7 @@ class ContinuationRoutingTests(ContinuationTests):
         self.assertFalse(self.run_attempt(2, self.report(needs=['ssh:host-b:alex'])))
         extra = self.adapter.review.call_args.args[4]
         self.assertEqual(extra[0], 'Your action: Change HQ-Worker worker-1 to mac (or drop the pin), then move the task to Ready.')
-        self.asana.move.assert_called_once_with('t', 'v')
+        self.asana.move.assert_called_once_with('t', 'f')
 
     def test_disjoint_workers_give_one_owner_action(self):
         self.assertFalse(self.run_attempt(1, self.report(needs=['sudo:worker-1:root', 'ssh:host-b:alex'])))
@@ -782,22 +804,61 @@ class ContinuationRoutingTests(ContinuationTests):
     def test_string_and_list_needs_route_to_ssh_worker(self):
         """a single canonical string equals a one-element list; one continuation each."""
         self.reqs = ['repo:ai-ops-hub', 'git-worktree']
-        self.workers[0]['capabilities'] = ['repo:ai-ops-hub', 'git-worktree', 'ssh:boiler:u757794557']
-        for n, needs in enumerate(('ssh:boiler:u757794557', ['ssh:boiler:u757794557']), 1):
+        self.workers[0]['capabilities'] = ['repo:ai-ops-hub', 'git-worktree', 'ssh:host-b:alex']
+        for n, needs in enumerate(('ssh:host-b:alex', ['ssh:host-b:alex']), 1):
             with self.subTest(needs=needs):
                 self.created.clear()
                 self.assertTrue(self.run_attempt(n, self.report(needs=needs)))
                 self.assertEqual(len(self.created), 1)
                 self.assertEqual(self.created[0]['requirements'],
-                                 ['repo:ai-ops-hub', 'git-worktree', 'ssh:boiler:u757794557'])
+                                 ['repo:ai-ops-hub', 'git-worktree', 'ssh:host-b:alex'])
+
+    def test_conclusive_needs_reroute_without_progress_or_model(self):
+        """effects none, completed [], needs ssh:... that a worker offers is rerouted once, no AI, no progress."""
+        self.reqs = ['repo:ai-ops-hub', 'git-worktree']
+        self.workers[0]['capabilities'] = ['repo:ai-ops-hub', 'git-worktree', 'ssh:host-b:alex']
+        self.adapter.advise = Mock(side_effect=AssertionError('no model call for a conclusive reroute'))
+        self.assertTrue(self.run_attempt(1, self.report(error='missing_ssh_host_access', completed=[],
+                                                        needs=['ssh:host-b:alex'])))
+        self.assertEqual(self.created[-1]['requirements'], ['repo:ai-ops-hub', 'git-worktree', 'ssh:host-b:alex'])
+        self.assertEqual(len(self.created), 1)
+
+    def test_omitted_needs_inferred_from_evidence_and_offered_label(self):
+        """No `needs` key, but the error names a canonical label a registered worker offers: one reroute, no progress, no model."""
+        self.reqs = ['repo:ai-ops-hub']
+        self.workers[0]['capabilities'] = ['repo:ai-ops-hub', 'ssh:host-b:alex']
+        self.adapter.advise = Mock(side_effect=AssertionError('no model call for a conclusive reroute'))
+        self.assertTrue(self.run_attempt(1, self.report(error='ssh:host-b:alex access denied', completed=[])))
+        self.assertEqual(self.created[-1]['requirements'], ['repo:ai-ops-hub', 'ssh:host-b:alex'])
+        # A label no registered worker offers is never inferred into a requirement.
+        self.created.clear()
+        self.adapter.advise = Mock(return_value=([], False))
+        self.assertFalse(self.run_attempt(2, self.report(error='ssh:nowhere:root access denied', completed=[])))
+        self.assertEqual(self.created, [])
+
+    def test_same_error_on_a_new_validated_route_is_not_an_identical_retry(self):
+        self.assertTrue(self.run_attempt(1, self.report(error='handler missing', completed=['s'])))
+        self.assertFalse(self.run_attempt(101, self.report(error='handler missing', completed=['s'])))  # same method
+        self.assertIn('already continued', self.adapter.review.call_args.args[4][-1])
+        self.assertTrue(self.run_attempt(102, self.report(error='handler missing', completed=['s'], needs=['sudo:worker-1:root'])))
+        self.assertEqual(self.created[-1]['requirements'], ['worker:worker-1', 'sudo:worker-1:root'])
+        view = self.adapter.assignment_view  # the route is now the task's own: repeating it is identical
+        self.adapter.assignment_view = lambda a: (lambda v: {**v, 'assignment': {
+            **v['assignment'], 'requirements': ['worker:worker-1', 'sudo:worker-1:root']}})(view(a))
+        self.assertFalse(self.run_attempt(103, self.report(error='handler missing', completed=['s'], needs=['sudo:worker-1:root'])))
+
+    def test_needs_already_required_is_not_a_reroute(self):
+        self.reqs = ['worker:worker-1', 'sudo:worker-1:root']
+        self.assertFalse(self.run_attempt(1, self.report(completed=[], needs=['sudo:worker-1:root'])))
+        self.assertEqual(self.created, [])
 
     def test_no_eligible_worker_gives_owner_action(self):
         self.reqs = []
-        self.assertFalse(self.run_attempt(1, self.report(needs=['ssh:boiler:u757794557'])))
-        self.assertIn('Your action: Restore ssh:boiler:u757794557 on worker worker-1', self.adapter.review.call_args.args[4][0])
+        self.assertFalse(self.run_attempt(1, self.report(needs=['ssh:host-c:alex'])))
+        self.assertIn('Your action: Restore ssh:host-c:alex on worker worker-1', self.adapter.review.call_args.args[4][0])
 
     def test_stops_preserved_with_needs(self):
-        self.assertFalse(self.run_attempt(2, self.report(needs=['repo:x'], completed=[])))
+        self.assertFalse(self.run_attempt(2, self.report(completed=[])))  # no progress and no routing gap: still stops
         self.assertFalse(self.run_attempt(3, self.report(needs=['repo:x'], owner_action='Do it')))
         self.assertEqual(self.created, [])
 
@@ -823,6 +884,11 @@ class ContinuationRoutingTests(ContinuationTests):
                                                          'integration.json': (None, json.dumps(merged).encode())})
         self.adapter.sync('t', 'running', self.stories, {'id': 1, 'state': 'completed'})
         self.assertIn('Pending: ["Merge to main", "Deploy hub-worker", "Verify hub-worker"]', self.created[-1]['brief'])
+
+
+# Inherited tests already run in their own module; this class only adds its own.
+for _name in [n for n in dir(ContinuationTests) if n.startswith('test_')]:
+    setattr(ContinuationRoutingTests, _name, None)
 
 
 class RetryAuthorizationTests(unittest.TestCase):
@@ -935,6 +1001,16 @@ class RoutingTests(unittest.TestCase):
         self.assertEqual(gates['approvals'], {'a1': 'do x', 'a2': 'do y'})
         self.assertEqual(gates['normalised'], ['HQ-Not-Before', 'HQ-Approval a1'])
         self.assertEqual(self.adapter.gates({'notes': 'HQ-Approval: a1 | x'})['normalised'], [])
+
+    def test_known_site_capability_is_routed_from_the_start_only_when_a_worker_offers_it(self):
+        label = 'ssh:host-b:alex'
+        self.adapter.config['site_requirements'] = {'shop.example.org': label}
+        route = lambda notes: self.adapter.routing({'name': 'Fix', 'notes': notes}, {'approvals': {}})  # noqa: E731
+        self.hub.call.side_effect = lambda m, p, b=None: (200, {'workers': [{'worker_key': 'worker-1', 'capabilities': [label, 'repo:ai-ops-hub', 'git-worktree']}]})
+        self.assertIn(label, route('Site: https://shop.example.org/')['requirements'])
+        self.assertNotIn(label, route('Site: https://example.org/')['requirements'])
+        self.hub.call.side_effect = lambda m, p, b=None: (200, {'workers': [{'worker_key': 'worker-1', 'capabilities': ['repo:ai-ops-hub', 'git-worktree']}]})
+        self.assertNotIn(label, route('Site: https://shop.example.org/')['requirements'])  # no gap is created
 
     def test_hq_worker_selects_host_independently_of_agent(self):
         route = lambda notes: self.adapter.routing({'notes': notes}, {'approvals': {}})  # noqa: E731

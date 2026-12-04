@@ -4,7 +4,7 @@ import re
 from pathlib import Path
 
 from .. import registry
-from ..worker_outcome import parse_outcome
+from ..worker_outcome import BARE_DELIVERY, parse_outcome
 from .common import AdapterError, INTEGRATION_REQUIREMENTS
 
 
@@ -34,25 +34,6 @@ class CompletionMixin:
         if claim.get('status') == 'incomplete' and not review and self.verification_only(claim, contents):
             claim = dict(claim, status='success')
         return claim, review
-
-    def owner_blocked(self, aid):
-        """A run that did all independent work and ended on a genuine owner-only step, with no failed delivery step.
-
-        Such a run belongs in Review; a failed integration, push or deployment stays a failure.
-        """
-        claim, _ = self.claimed_outcome(aid)
-        if claim.get('status') != 'incomplete' or not str(claim.get('owner_action') or '').strip() \
-                or not claim.get('completed') or claim.get('effects') not in ('none', 'known'):
-            return False
-        _, contents = self.attempt_artifacts(aid)
-        try:
-            merged = json.loads(contents['integration.json'][1]) if 'integration.json' in contents else {}
-            delivery = json.loads(contents['delivery.json'][1]) if 'delivery.json' in contents else {}
-            return not (merged.get('integration_error') or merged.get('push_error')
-                        or any(d.get('deployed') is not True and not d.get('converging') for d in merged.get('deployments') or [])
-                        or any(delivery.get(k) for k in ('git_error', 'push_error', 'read_only_violation')))
-        except (ValueError, TypeError, AttributeError):
-            return False
 
     @staticmethod
     def verification_only(claim, contents):
@@ -97,19 +78,29 @@ class CompletionMixin:
         if not str(claim.get('error') or '').strip():
             return 'the incomplete outcome names no underlying error'
         unknown = claim.get('effects') not in CONTINUE_EFFECTS  # continues as a non-mutating reconciliation (see note)
-        if not unknown and not any(str(c).strip() for c in claim.get('completed') or []):
+        if not unknown and not any(str(c).strip() for c in claim.get('completed') or []) and not self.needs_reroute(claim, aid):
             return 'no completed step (no meaningful progress)'
         key = self.assignment_view(aid)['assignment']['request_key']
         error = re.sub(r'[^a-z0-9]+', '-', str(claim['error']).lower()).strip('-')
+        route = self.__dict__.setdefault('routes', {})[aid] = self.continuation_route(claim, aid)
         for previous in re.findall(r'-[ca](\d+)', key):
             prior, _ = self.claimed_outcome(int(previous))
             prior_error = re.sub(r'[^a-z0-9]+', '-', str(prior.get('error') or '').lower()).strip('-')
             if not prior_error:
                 return 'previous continuation error unavailable; cannot safely establish a distinct error'
-            if error == prior_error:
+            # The same error is a repeat only on the same route: a newly validated capability (another worker) is a different method.
+            if error == prior_error and not route['stop'] \
+                    and set(route['requirements']) <= set(self.assignment_view(int(previous))['assignment']['requirements']):
                 return 'this error was already continued in this Ready move'
-        route = self.__dict__.setdefault('routes', {})[aid] = self.continuation_route(claim, aid)
         return route['stop']
+
+    def needs_reroute(self, claim, aid):
+        """A conclusive routing gap: valid canonical `needs` that add a requirement a registered worker offers.
+
+        Needs no progress and no AI (nothing ran that could be lost); a stopped or unchanged route is not one.
+        """
+        route = self.continuation_route(claim, aid)
+        return not route['stop'] and route['requirements'] != list(self.assignment_view(aid)['assignment']['requirements'])
 
     def continuation_route(self, claim, aid):
         """Requirements for the continuation: the original set plus validated canonical `needs` of the claim.
@@ -122,7 +113,10 @@ class CompletionMixin:
         reqs = list(old['requirements'])
         needs = claim.get('needs')
         if needs in (None, []):
-            return {'stop': None, 'requirements': reqs}
+            needs = self.inferred_needs(claim, reqs)  # omitted needs: a label the evidence names and a registered worker offers
+            if not needs:
+                return {'stop': None, 'requirements': reqs}
+            return {'stop': None, 'requirements': reqs + needs}
         if isinstance(needs, str) and needs.strip():
             needs = [needs]  # a single label string equals a one-element list; same validation follows
         bad = [needs] if not isinstance(needs, list) else [n for n in needs if not isinstance(n, str) or n != registry.canonical_capability(n)
@@ -135,21 +129,39 @@ class CompletionMixin:
         if len(reqs) > 20:
             return {'stop': 'continuation requirements exceed the Coordinator limit of 20 labels',
                     'action': 'Reduce the task requirements, then move it to Ready.'}
+        gap = self.capability_gap(reqs)
+        return {**gap, 'requirements': reqs} if gap else {'stop': None, 'requirements': reqs}
+
+    def inferred_needs(self, claim, reqs):
+        """Canonical ssh/sudo labels named in the outcome's own error/pending text that no current requirement covers and
+        that a registered worker offers together with the existing requirements; never a grant, only a routing hint."""
+        text = ' '.join(json.dumps(claim.get(k)) for k in ('error', 'pending', 'owner_action') if claim.get(k)).lower()
+        found = [n for n in dict.fromkeys(re.findall(r'\b(?:ssh|sudo):[a-z0-9][a-z0-9._-]*:[a-z0-9][a-z0-9._-]*(?::[a-z0-9][a-z0-9._-]*)?', text))
+                 if registry.TYPED_REQUIREMENT.fullmatch(n) and not registry.capability_satisfied(n, reqs)]
+        return [n for n in found[:4] if not self.capability_gap(reqs + [n])]
+
+    def capability_gap(self, reqs):
+        """None, or {'stop', 'action'} when no registered worker can ever offer the full requirement set.
+
+        Shared by the first dispatch (explicit targets such as a pin or `ssh:` access must not fall through to another
+        host) and by continuations. An offline or busy worker is temporary and is not a gap.
+        """
         status, reply = self.hub_call('GET', '/v1/workers')
         workers = reply.get('workers') if status == 200 and isinstance(reply, dict) else None
         if not workers:
-            return {'stop': None, 'requirements': reqs}  # worker list unavailable: Coordinator matches at claim time
+            return None  # worker list unavailable: the coordinator matches at claim time
         gaps = {}
         for w in workers:
             have = list(w.get('capabilities') or []) + [f'worker:{w.get("worker_key")}']
             gaps[w['worker_key']] = [r for r in reqs if not registry.capability_satisfied(r, have)]
         if any(not g for g in gaps.values()):
-            return {'stop': None, 'requirements': reqs}
+            return None
         pin = next((r for r in reqs if r.startswith('worker:')), None)
         free = {k: [r for r in g if r != pin] for k, g in gaps.items()}
         other = next((k for k, g in free.items() if not g), None)
         if pin and other:
-            return {'stop': f'the pin {pin} prevents the remaining work ({", ".join(gaps.get(pin[7:]) or ["?"])} missing there)',
+            there = f'{", ".join(gaps[pin[7:]])} missing there' if gaps.get(pin[7:]) else 'no such worker is registered or online'
+            return {'stop': f'the pin {pin} prevents the remaining work ({there})',
                     'action': f'Change HQ-Worker {pin[7:]} to {other} (or drop the pin), then move the task to Ready.'}
         key, miss = min(free.items(), key=lambda kv: len(kv[1]))
         return {'stop': f'no registered worker offers all of: {", ".join(reqs)}',
@@ -307,8 +319,11 @@ class CompletionMixin:
             wanted = parse_delivery(report) or {'push': [], 'deploy': []}
             pushes = wanted['push']
             lines = [line.partition(':')[2] for line in report.splitlines() if line.startswith('HQ-Delivery:')]
-            if lines:
-                raw = json.loads(lines[-1])
+            if lines and lines[-1].strip().lower() not in BARE_DELIVERY:
+                try:
+                    raw = json.loads(lines[-1])
+                except ValueError:
+                    return f'HQ-Delivery line is not valid JSON (use `HQ-Delivery: {{"integrate":"main"}}`): {lines[-1].strip()[:80]!r}.'
                 if not isinstance(raw, dict) or not isinstance(raw.get('push', []), list) or len(raw.get('push', [])) != len(pushes):
                     return 'Project push request is malformed.'
             if delivery.get('read_only_violation'):
@@ -345,9 +360,22 @@ class CompletionMixin:
                         or record.get('requested_sha', record.get('sha')) != spec['sha']
                         or not re.fullmatch(r'[0-9a-f]{40}', record.get('sha') or '')):
                     return 'Project repository, ref, commit or remote readback does not match trusted push evidence.'
-        except (ValueError, TypeError, KeyError, AttributeError):
-            return 'Delivery evidence is malformed.'
+        except (ValueError, TypeError, KeyError, AttributeError) as error:
+            return f'Delivery evidence is malformed ({error.__class__.__name__}: {str(error)[:120]}).'
         return None
+
+    def branch_only_success(self, aid):
+        """A verified success claim whose delivery is a pushed, read-back task branch with no integration requested:
+        the owner reviews the branch (an explicitly scoped observation), nothing technical failed."""
+        claim, review = self.claimed_outcome(aid)
+        _, contents = self.attempt_artifacts(aid)
+        try:
+            delivery = json.loads(contents['delivery.json'][1]) if 'delivery.json' in contents else {}
+        except ValueError:
+            return False
+        return (claim.get('status') in SUCCESS and not review and 'integration.json' not in contents
+                and bool(delivery.get('committed') and delivery.get('pushed') and delivery.get('remote_verified'))
+                and not any(delivery.get(k) for k in ('git_error', 'push_error', 'read_only_violation')))
 
     def completion_target(self, aid):
         """Resolve a verified success to the configured project outcome."""

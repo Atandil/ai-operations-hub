@@ -314,8 +314,8 @@ class WorkerProtocolTests(unittest.TestCase):
 
     def test_explicit_boiler_requirement_excludes_worker_without_it(self):
         self.call('worker-1', 'POST', '/v1/worker/register',
-                  {'capabilities': ['os:linux', 'repo:ai-ops-hub', 'ssh:boiler:u757794557']})
-        assignment, _ = self.assign(requirements=['ssh:boiler:u757794557'])
+                  {'capabilities': ['os:linux', 'repo:ai-ops-hub', 'ssh:host-b:alex']})
+        assignment, _ = self.assign(requirements=['ssh:host-b:alex'])
         self.assertIn({'assignment_id': str(assignment), 'reason': 'missing_capabilities'}, self.claim('worker-2')['skipped'])
         claim = self.claim('worker-1')
         self.assertTrue(claim['assignment'])
@@ -535,6 +535,32 @@ class WorkerProtocolTests(unittest.TestCase):
                          {'fencing_token': claim['fencing_token'], 'event_key': f'hb-{uuid.uuid4()}', 'message': 'running'})
         self.assertTrue(beat[1]['cancel_requested'])
         self.assertEqual(self.complete('worker-1', claim, 'cancelled')[1]['assignment_state'], 'cancelled')
+
+    def test_completion_racing_a_stop_ends_cancelled_with_the_report_kept(self):
+        assignment, _ = self.assign()
+        claim = self.claim('worker-1')
+        cancel = f'/v1/assignments/{assignment}/cancel'
+        self.assertTrue(self.call('hq', 'POST', cancel, {})[1]['cancel_requested'])
+        # A new authorisation for the same task is refused while the stop is pending (no queued continuation).
+        status, reply = self.call('hq', 'POST', '/v1/assignments', {'request_key': f'test:{uuid.uuid4()}', 'task_id': self.task_id,
+                                                                   'brief': 'Continue.', 'providers': ['codex']})
+        self.assertEqual((status, reply['error']), (409, 'stop_pending'))
+        # The worker finished before its next heartbeat: the report is stored, but the assignment ends cancelled.
+        done = self.complete('worker-1', claim, 'completed')
+        self.assertEqual((done[0], done[1]['assignment_state']), (201, 'cancelled'))
+        view = self.get(assignment)
+        self.assertEqual(view['assignment']['state'], 'cancelled')
+        self.assertEqual(self.sql(f"SELECT count(*) FROM hub.reports WHERE attempt_id={claim['attempt_id']}"), '1')
+        # Repeated stop is a no-op, and once the stop is final a fresh authorisation is accepted.
+        self.assertEqual(self.call('hq', 'POST', cancel, {})[0], 200)
+        self.assertEqual(self.call('hq', 'POST', '/v1/assignments', {'request_key': f'test:{uuid.uuid4()}', 'task_id': self.task_id,
+                                                                    'brief': 'Fresh Ready.', 'providers': ['codex']})[0], 201)
+
+    def test_queued_stop_is_immediate_and_idempotent(self):
+        assignment, _ = self.assign()
+        cancel = f'/v1/assignments/{assignment}/cancel'
+        self.assertEqual(self.call('hq', 'POST', cancel, {})[1]['state'], 'cancelled')
+        self.assertEqual(self.call('hq', 'POST', cancel, {})[1]['state'], 'cancelled')
 
     # --- the Python worker client against the real coordinator -----------------------
     def worker(self, tmp, run):
@@ -925,12 +951,12 @@ class WorkerProtocolTests(unittest.TestCase):
         self.sql(f"UPDATE hub.assignments SET lease_expires_at = clock_timestamp() - interval '1 second' "
                  f"WHERE id = {int(both[0]['id'])}")
         self.adapter(asana, lost_worker_recovery=False).run_once()
-        self.assertEqual(asana.tasks[gid]['section'], 'Review')
+        self.assertEqual(asana.tasks[gid]['section'], 'Failed')  # unresolved technical outcome, not an owner decision
         self.assertIn('reconcile', asana.comments(gid, f'[hq-a{both[0]["id"]}:review]')[0])
         third = asana.owner_move(gid, 'Ready')
         self.adapter(asana, lost_worker_recovery=False).run_once()
         self.assertEqual(len(self.asana_assignments(gid)), 2, 'no attempt while the previous outcome is unknown')
-        self.assertEqual(asana.tasks[gid]['section'], 'Review')  # unknown is not runnable; back to Review
+        self.assertEqual(asana.tasks[gid]['section'], 'Failed')  # unknown is not runnable; back to Failed
         self.assertIsNotNone(third)
         writes = len(asana.writes)
         self.adapter(asana, lost_worker_recovery=False).run_once()

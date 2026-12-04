@@ -61,6 +61,9 @@ TRANSIENT = re.compile(r'429|rate[ -_]?limit|timed? ?out|temporar|unavailable|ov
                        r'cache|try again|retry-after', re.I)
 WAIVER = re.compile(r'waive|treat .{0,40}(?:out of scope|residual)|skip(?:ping)? (?:the )?(?:acceptance|verification)|'
                     r'claim success|record(?:ed)? .{0,30} as (?:a )?residual', re.I)
+# A prerequisite that only re-arms Hub state (move to Ready, rerun, restart) is internal plumbing, not an owner-only need.
+INTERNAL_REARM = re.compile(r'\b(?:move|moving|return|put|set|re-?arm|re-?queue|re-?run|restart|resume)\b.{0,60}\b(?:ready|task|attempt|assignment)\b'
+                            r'|\bready\b', re.I)
 SECRET = re.compile(r'(?i)(bearer\s+\S+|(?:token|secret|password|passwd|api[_-]?key|authorization)\s*[:=]\s*\S+|'
                     r'\b[A-Za-z0-9_\-]{36,}\b|[\w.+-]+@[\w-]+\.[\w.-]+)')
 
@@ -274,6 +277,19 @@ class AdvisorMixin:
                 journal.add(event='outcome', key=key, recovery_aid=aid, target=target,
                             owner_free=target == 'done', unsafe=state == 'unknown')
         self.advisor_milestone(cfg, journal)
+
+    def advisor_decision(self, aid):
+        """True when the stored advice for this assignment is a genuine owner decision: kind owner_decision, an owner
+        needed and the exact prerequisite named (never inferred from a bare owner_action)."""
+        cfg = self.advisor_config()
+        if not cfg:
+            return False
+        for case in self.advisor_journal(cfg).cases().values():
+            advice = case.get('advice') or {}
+            if case.get('aid') == aid and advice.get('blocker_kind') == 'owner_decision' and advice.get('owner_needed') \
+                    and (advice.get('exact_owner_prerequisite') or '').strip():
+                return True
+        return False
 
     def advise(self, task, aid, state, claim, stop, review_held=False, stories=()):
         """(Extra Review-comment lines, whether) a recovery attempt is queued. Never raises into the escalation."""
@@ -503,10 +519,35 @@ class AdvisorMixin:
     def _decide(self, advice, old, claim, state, review_held, case):
         """(recovery request body | None, reason). Deterministic gates; the model never executes anything."""
         action, kind = advice['next_action'], advice['blocker_kind']
-        if state == 'unknown' or claim.get('effects') not in CONTINUE_EFFECTS:
-            return None, 'side effects are not known to be none/known; diagnosis only'
+        # Unknown effects are never replayed, but the advised owner-free route may establish the real state: it is queued once
+        # as a read-only reconciliation (below) after every other gate, not rejected outright.
+        # Dedup is the journal key (Ready lineage + distinct error): a materially new error may get one more read-only
+        # reconciliation after a recovery, the same error never does.
+        unsafe = state == 'unknown' or claim.get('effects') not in CONTINUE_EFFECTS
         if re.search(r'^HQ-Approval:', old['brief'], re.M | re.I):
             return None, 'the brief carries an explicit HQ-Approval gate; diagnosis only'
+        # One rule: judge the advice by its concrete evidence, not its labels or model flags (owner_needed, owner_free_path,
+        # policy_permits). With verbatim evidence and a concrete method, a route the code can establish (a canonical capability
+        # a registered worker offers that the task does not yet require) is a reroute, and an owner_action/insufficient_evidence
+        # label without a genuine owner need is a routine repair. Genuine owner decisions/prerequisites stay with the owner.
+        concrete = advice['supporting_evidence'] and len(advice['action_detail'].strip()) >= 20
+        label = advice.get('capability_needed')
+        prerequisite = advice.get('exact_owner_prerequisite') or ''
+        genuine = (kind in ('owner_only_prerequisite', 'owner_decision')
+                   or (advice['owner_needed'] and not (prerequisite and INTERNAL_REARM.search(prerequisite))))
+        promoted = None
+        if concrete and not unsafe and label and label == registry.canonical_capability(label) and kind != 'owner_decision' \
+                and action in ('reroute_other_worker', 'use_authorised_host_route', 'owner_action'):
+            route = self.continuation_route({'needs': [label]}, case['aid'])
+            if not route['stop'] and route['requirements'] != list(old['requirements']):
+                promoted = ('reroute_other_worker', 'capability_or_routing_gap', True)
+        if (promoted is None and concrete and not genuine and advice['owner_free_path']
+                and (action == 'owner_action' or kind == 'insufficient_evidence')):
+            promoted = ('routine_repair', 'routine_repair', False)
+        if promoted:
+            action, kind = promoted[:2]
+            advice = {**advice, 'next_action': action, 'blocker_kind': kind, 'owner_needed': False,
+                      'policy_permits': True, **({'owner_free_path': True} if promoted[2] else {})}
         if (advice['owner_needed'] or not advice['owner_free_path'] or not advice['policy_permits']
                 or kind in DIAGNOSTIC_KINDS or action in ('owner_action', 'complete_with_existing_evidence')):
             return None, ('success is decided only by trusted delivery evidence' if action == 'complete_with_existing_evidence'
@@ -516,7 +557,9 @@ class AdvisorMixin:
         if not advice['supporting_evidence']:
             return None, 'advice lacks verbatim supporting evidence'
         requirements, providers, not_before, delay = list(old['requirements']), list(old['providers']), None, None
-        label = advice.get('capability_needed')
+        label = None if unsafe else advice.get('capability_needed')
+        if unsafe:
+            action = 'reconcile_readonly'
         if action == 'reroute_other_worker' and not label:
             return None, 'no canonical capability named for the reroute'
         if label and label == registry.canonical_capability(label) and action in ('reroute_other_worker', 'use_authorised_host_route'):
@@ -526,12 +569,14 @@ class AdvisorMixin:
             requirements = route['requirements']
         if action == 'reroute_other_worker' and requirements == list(old['requirements']):
             return None, 'the capability is already required; no different route'
-        if action == 'switch_provider':
+        if action == 'switch_provider' and not unsafe:
             used = ((self.assignment_view(case['aid']).get('attempts') or [{}])[-1]).get('provider')
             providers = [p for p in providers if p != used] + [p for p in providers if p == used]
             if len(old['providers']) < 2 or providers == list(old['providers']):
                 return None, 'the provider choice is strict or no alternative is authorised'
-        if action == 'wait_and_retry':
+        if unsafe:
+            pass  # same worker, providers and requirements: read-only verification only
+        elif action == 'wait_and_retry':
             text = ' '.join(str(claim.get(k)) for k in ('error', 'completed', 'pending')) + ' ' + str(old.get('state_reason'))
             _, contents = self.attempt_artifacts(case['aid'])
             text += contents.get('report.md', (None, b''))[1].decode(errors='replace')[-2000:]
@@ -548,6 +593,9 @@ class AdvisorMixin:
         verified, pending = self.trusted_delivery(case['aid'], claim.get('pending') or [])
         note = (f'Recovery attempt for assignment {case["aid"]}, same authorised scope, no new permissions. '
                 f'Underlying error: {error}. Advisory (untrusted, a model suggestion): {scrub(advice["action_detail"], 600)} '
+                + ('Effects of the earlier attempt are UNKNOWN: use only non-mutating readbacks (git, the coordinator, target state) to '
+                   'establish what actually happened; do NOT repeat any push, merge, deployment, migration or external write. '
+                   'Report the established state. ' if unsafe else '') +
                 'Validate it against the real state first. Do not waive or soften any stated acceptance criterion, do not '
                 'repeat a commit, deployment or external write, and do not widen access. If still blocked, end incomplete '
                 'with the exact blocker and owner action. One recovery attempt per distinct error.\n'

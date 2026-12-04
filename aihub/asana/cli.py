@@ -17,6 +17,7 @@ def main(argv=None):
     parser.add_argument('--evidence', help='Reviewed result and owner approval or content rejection reason.')
     parser.add_argument('--approval', help='HQ-Approval id for approve/reject/changes/revoke.')
     parser.add_argument('--advisor-summary', action='store_true', help='Print the Recovery Advisor pilot summary and exit.')
+    parser.add_argument('--stop', metavar='TASK|all|status', help='Owner emergency stop: one Asana task GID, `all` or `status`.')
     args = parser.parse_args(argv)
     if bool(args.task) != bool(args.command):
         parser.error('--task and --command must be supplied together')
@@ -29,6 +30,11 @@ def main(argv=None):
     hub = Hub(config['hq_url'], Path(config['hq_token_file']).read_text().strip())
     try:
         adapter = Adapter(asana, hub, config, dry_run=args.dry_run)
+        if args.stop:
+            from .stop import render, run
+            results = run(adapter, args.stop)
+            print(json.dumps({'ok': not any(r['state'] == 'error' for r in results), 'results': results, 'text': render(results)}))
+            return 0
         if args.command:
             actions = adapter.command(args.task, args.command, args.evidence, args.approval)
         else:

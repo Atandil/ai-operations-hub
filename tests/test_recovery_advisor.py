@@ -24,7 +24,7 @@ def reply(content):
             'usage': {'total_tokens': 900, 'cost': 0}, 'latency_s': 2.0}
 
 
-class AdvisorBoundaryTests(unittest.TestCase):
+class AdvisorFixture(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -83,6 +83,8 @@ class AdvisorBoundaryTests(unittest.TestCase):
                 self.assertEqual(self.adapter.review.call_args.args[3], 'incomplete')
                 self.assertEqual(self.created, [])
 
+
+class AdvisorBoundaryTests(AdvisorFixture):
     def test_no_call_for_success_or_normal_continuation(self):
         self.run_attempt(1, 'ok\nHQ-Outcome: {"status":"success"}')
         self.asana.move.assert_called_once_with('t', 'd')
@@ -131,7 +133,7 @@ class AdvisorBoundaryTests(unittest.TestCase):
         # The recovery attempt fails with a new error: a fresh consultation; identical advice is not repeated.
         self.run_attempt(101, self.report(error='other', completed=['x']), model=model)
         self.assertEqual(model.call_count, 2)
-        self.asana.move.assert_called_once_with('t', 'v')
+        self.asana.move.assert_called_once_with('t', 'f')
         self.assertIn('identical to an earlier advised method', self.extra())
         self.run_attempt(101, self.report(error='other', completed=['x']), model=model)  # poll/restart: no third call
         self.assertEqual(model.call_count, 2)
@@ -150,6 +152,14 @@ class AdvisorBoundaryTests(unittest.TestCase):
         self.run_attempt(1, self.report(), model=Mock(return_value=reply(item)))
         self.assertIn('api:github', self.created[-1]['requirements'])
         self.assertNotIn('not_before', self.created[-1])
+
+    def test_model_owner_flags_do_not_override_a_concrete_authorised_route(self):
+        """A641: owner_needed/owner_free_path=false and an owner_action label cannot hide a capability the code can route."""
+        item = advice(blocker_kind='owner_only_prerequisite', next_action='owner_action', capability_needed='api:github',
+                      owner_needed=True, owner_free_path=False, policy_permits=False,
+                      exact_owner_prerequisite='Grant GitHub access', action_detail='Run the CI readback on the host with api:github.')
+        self.run_attempt(1, self.report(), model=Mock(return_value=reply(item)))
+        self.assertIn('api:github', self.created[-1]['requirements'])
 
     def test_copilot_preferred_then_one_free_fallback(self):
         self.adapter.config['recovery_advisor']['copilot_cmd'] = ['ssh', 'x']
@@ -173,7 +183,7 @@ class AdvisorBoundaryTests(unittest.TestCase):
         self.run_attempt(1, self.report(), model=model)
         self.assertEqual([c.args[1]['route'] for c in model.call_args_list], ['openrouter', 'groq'])
         self.assertEqual(self.created, [])
-        self.asana.move.assert_called_once_with('t', 'v')
+        self.asana.move.assert_called_once_with('t', 'f')
         self.assertIn('no usable advice', self.extra())
         self.run_attempt(1, self.report(), model=model)  # no retry loop
         self.assertEqual(model.call_count, 2)
@@ -186,7 +196,7 @@ class AdvisorBoundaryTests(unittest.TestCase):
             with self.subTest(n=n):
                 self.run_attempt(n, self.report(), model=Mock(return_value=item))
                 self.assertEqual(self.created, [])
-                self.asana.move.assert_called_once_with('t', 'v')
+                self.asana.move.assert_called_once_with('t', 'f')
                 self.adapter.__dict__['stories'] = None
                 self.stories.clear()
                 self.journal.unlink()
@@ -202,7 +212,7 @@ class AdvisorBoundaryTests(unittest.TestCase):
                 self.created.clear()
                 self.run_attempt(n, text, model=Mock(return_value=reply(item)))
                 self.assertEqual(self.created, [])
-                self.asana.move.assert_called_once_with('t', 'v')
+                self.asana.move.assert_called_once_with('t', 'f')
                 self.assertIn('No recovery attempt', self.extra())
                 self.stories.clear()
                 self.journal.unlink()
@@ -214,10 +224,33 @@ class AdvisorBoundaryTests(unittest.TestCase):
         self.assertIn('non-mutating reconciliation attempt was queued', self.extra())
 
     def test_unknown_effects_in_a_reconciliation_itself_go_to_review_with_evidence(self):
-        self.created.append({'request_key': self.key + '-c1', 'brief': 'Original scope'})
+        self.created.append({'request_key': self.key + '-c1', 'brief': 'Original scope\n\n--- HQ automatic continuation ---\n'
+                             'Continuation of assignment 1. The effects of that run are UNKNOWN: first establish the state'})
         self.run_attempt(2, 'x', state='unknown', model=Mock(return_value=reply(self.DIAGNOSIS)))
         self.assertEqual(len(self.created), 1)
         self.assertIn('Unknown effects not auto-reconciled', self.extra())
+
+    def test_new_error_after_a_recovery_gets_one_readonly_reconciliation(self):
+        """A593 -> A596: a success claim without `effects` is not unknown, and a distinct new error after a recovery
+        is not blocked; the reconciliation is read-only and polls/restarts do not consult the model again."""
+        self.created.append({'request_key': self.key + '-a1', 'brief': 'Original scope'})  # the earlier recovery attempt
+        failed = json.dumps({'integrated': True, 'remote_main_verified': True, 'deployments': [{'deployed': False}]})
+        self.adapter.__dict__.pop('_artifact_cache', None)
+        self.adapter.attempt_artifacts = lambda a: ({}, {'report.md': (None, b'HQ-Outcome: {"status":"success"}'),
+                                                         'integration.json': ({'id': 1}, failed.encode())})
+        model = Mock(return_value=reply(advice(
+            blocker_kind='insufficient_evidence', next_action='routine_repair', capability_needed=None,
+            supporting_evidence=['Required deployment evidence is missing or failed.'],
+            action_detail='Reconcile without replay: read back Git and the target, then report the established state.')))
+        with patch.object(advisor, 'ask', model):
+            self.adapter.sync('t', 'running', self.stories, {'id': 101, 'state': 'completed'})
+            self.adapter.sync('t', 'running', self.stories, {'id': 101, 'state': 'completed'})
+        self.assertEqual(model.call_count, 1)
+        body = self.created[-1]
+        self.assertEqual(self.created[1], body)  # replay posts the identical body (coordinator: request_key_conflict)
+        self.assertEqual(body['request_key'], self.key + '-a1-a101')
+        self.assertIn('UNKNOWN', body['brief'])
+        self.assertIn('do NOT repeat any push', body['brief'])
 
     def test_unknown_effects_with_receipts_get_a_verification_attempt_not_a_blind_replay(self):
         sha = 'a' * 40
@@ -232,17 +265,45 @@ class AdvisorBoundaryTests(unittest.TestCase):
         self.assertIn('Trusted delivery', self.created[0]['brief'])  # the verified receipt travels with it
         self.assertIn('non-mutating readbacks', self.created[0]['brief'])
 
-    def test_unsupported_owner_action_is_challenged_and_genuine_owner_prerequisite_is_kept(self):
-        model = Mock(return_value=reply(advice()))
-        self.run_attempt(1, self.report(owner_action='Rearm manually'), model=model)
+    def test_unsupported_owner_action_is_challenged_and_genuine_owner_needs_are_kept(self):
+        self.run_attempt(1, self.report(owner_action='Rearm manually'), model=Mock(return_value=reply(advice())))
         self.assertEqual(self.created[-1]['request_key'], self.key + '-a1')  # owner-free route evidenced: continues
         self.assertIn('challenged as unverified', self.created[-1]['brief'])
         self.setUp()
-        genuine = advice(blocker_kind='owner_only_prerequisite', owner_needed=True, owner_free_path=False,
-                         next_action='owner_action', exact_owner_prerequisite='licence')
-        self.run_attempt(1, self.report(owner_action='Buy the licence'), model=Mock(return_value=reply(genuine)))
-        self.assertEqual(self.created, [])
-        self.assertIn('No recovery attempt', self.extra())
+        # kind insufficient_evidence + next_action owner_action + prerequisite "move task to Ready",
+        # yet owner-only need unestablished and a concrete owner-free method (web search + existing Ads API readbacks).
+        green = advice(blocker_kind='insufficient_evidence', next_action='owner_action', owner_needed=True,
+                       owner_free_path=True, policy_permits=False,
+                       exact_owner_prerequisite='Move the task to Ready to re-arm it under the current owner_action rule.',
+                       action_detail='Use a web search to identify the listings, then existing Ads API readbacks to check sync.')
+        self.run_attempt(1, self.report(owner_action='Owner must use the GBP UI'), model=Mock(return_value=reply(green)))
+        self.assertEqual(self.created[-1]['request_key'], self.key + '-a1')
+        self.assertIn('web search', self.created[-1]['brief'])
+        # the same advice with owner_needed false also continues
+        self.setUp()
+        rearm = {**green, 'owner_needed': False, 'policy_permits': True}
+        self.run_attempt(1, self.report(owner_action='x'), model=Mock(return_value=reply(rearm)))
+        self.assertEqual(self.created[-1]['request_key'], self.key + '-a1')
+        # genuine owner needs, no evidence or no concrete method stay with the owner
+        for over in ({'owner_needed': True, 'exact_owner_prerequisite': 'Approve the budget increase'},
+                     {'blocker_kind': 'owner_decision'}, {'supporting_evidence': []}, {'owner_free_path': False}):
+            with self.subTest(over=over):
+                self.setUp()
+                self.run_attempt(1, self.report(owner_action='x'), model=Mock(return_value=reply({**green, **over})))
+                self.assertEqual(self.created, [])
+
+    def test_unknown_effects_with_owner_free_advice_get_one_read_only_reconciliation(self):
+        # advice found an owner-free route but effects were unknown; it was rejected as diagnosis only.
+        model = Mock(return_value=reply(advice()))
+        self.run_attempt(1, self.report(effects='unknown', owner_action='Owner must check'), model=model)
+        self.assertEqual(self.created[-1]['request_key'], self.key + '-a1')
+        self.assertIn('do NOT repeat any push', self.created[-1]['brief'])
+        self.assertEqual(self.created[-1]['requirements'], ['repo:x'])
+        # a run that is itself a recovery is not reconciled again; genuine owner needs stay with the owner
+        self.created.clear()
+        self.created.append({'request_key': self.key + '-a1', 'brief': 'Original scope'})
+        self.run_attempt(101, self.report(effects='unknown', error='other'), model=Mock(return_value=reply(advice())))
+        self.assertEqual(len(self.created), 1)
 
     def test_hq_review_claim_is_challenged_but_explicit_hq_approval_is_kept(self):
         review = self.report() + '\nHQ-Review: needs owner'
@@ -380,7 +441,7 @@ class AdvisorBoundaryTests(unittest.TestCase):
         self.run_attempt(1, self.report(), model=Mock(return_value=reply(item)))
         digest = self.extra()
         self.assertIn('diagnosis only, not recovered', digest)
-        self.assertIn('outcome Review', digest)
+        self.assertIn('outcome Failed', digest)
         self.assertNotIn('real owner-free', digest)
         self.stories.clear()
         self.run_attempt(1, self.report(), model=Mock(side_effect=AssertionError('dedup')))  # same text, same advisor call
@@ -388,21 +449,28 @@ class AdvisorBoundaryTests(unittest.TestCase):
         self.setUp()
         self.run_attempt(1, self.report(), model=Mock(return_value=reply(advice())))
         self.run_attempt(101, self.report(completed=['x']), model=Mock(return_value=reply(advice())))
-        self.assertIn('recovery failed, ended Review', self.extra())
+        self.assertIn('recovery failed, ended Failed', self.extra())
 
     def test_ordinary_tasks_get_no_digest(self):
         self.run_attempt(1, 'ok\nHQ-Outcome: {"status":"success"}')
         self.assertEqual(self.adapter.review.call_args.args[4], [])
 
-    def test_owner_only_step_after_independent_work_is_review_not_failed(self):
+    def test_owner_action_is_failed_unless_a_genuine_decision(self):
         owner = self.report(completed=['built'], effects='known', owner_action='Log in')
         self.adapter.advisor_config = lambda: None
         self.run_attempt(1, owner, state='failed')
+        self.asana.move.assert_called_once_with('t', 'f')  # a technical step is not a decision
+        self.run_attempt(2, owner + '\nHQ-Review: choose vendor A or B; recommend A')
+        self.asana.move.assert_called_once_with('t', 'v')  # the agent's explicit decision request
+
+    def test_advisor_confirmed_decision_is_review_unconfirmed_owner_action_is_failed(self):
+        self.run_attempt(1, self.report(owner_action='Approve the 200 GBP spend'),
+                         model=Mock(return_value=reply(advice(next_action='owner_action', owner_needed=True, blocker_kind='owner_decision',
+                                                              exact_owner_prerequisite='Approve or reject the 200 GBP spend'))))
         self.asana.move.assert_called_once_with('t', 'v')
-        self.adapter.attempt_artifacts = lambda a: ({}, {'report.md': (None, owner.encode()), 'integration.json': (None, json.dumps(
-            {'integrated': True, 'deployments': [{'name': 'hub-adapter', 'deployed': False}]}).encode())})
-        self.assertFalse(self.adapter.owner_blocked(1))  # a failed deployment is never hidden
-        self.run_attempt(2, self.report(effects='known'), state='failed')  # no owner action: still Failed
+        self.run_attempt(2, self.report(owner_action='Open the browser and log in'),
+                         model=Mock(return_value=reply(advice(next_action='owner_action', owner_needed=True,
+                                                              blocker_kind='owner_only_prerequisite', exact_owner_prerequisite='log in'))))
         self.asana.move.assert_called_once_with('t', 'f')
 
     def test_stop_file_disabled_and_unsafe_use_the_normal_path(self):
@@ -414,7 +482,7 @@ class AdvisorBoundaryTests(unittest.TestCase):
         journal.add(event='consulted', key='v', aid=8, task='y', status='ok', unsafe=True)
         self.stories.clear()
         self.run_attempt(1, self.report())  # systemic (2+ tasks): no call, plain Review
-        self.asana.move.assert_called_once_with('t', 'v')
+        self.asana.move.assert_called_once_with('t', 'f')
         self.journal.unlink()
         Path(self.tmp.name, 'off').write_text('')
         self.run_attempt(2, self.report())
@@ -424,7 +492,7 @@ class AdvisorBoundaryTests(unittest.TestCase):
         self.assertFalse(self.journal.exists())
 
 
-class ConfigParkAdvisorTests(AdvisorBoundaryTests):
+class ConfigParkFixture(AdvisorFixture):
     """Pre-assignment validation failures: advisory diagnosis in the existing config/parking comment."""
     EVENT = {'gid': 'e', 'created_at': '2026-11-01T00:00:00Z'}
 
@@ -434,6 +502,8 @@ class ConfigParkAdvisorTests(AdvisorBoundaryTests):
         self.adapter.defaults['providers'] = ['claude', 'codex']
         inner = self.hub.call.side_effect
         self.hub.call.side_effect = lambda m, p, b=None: (lambda r: (r[0], {**r[1], 'task_id': 5}) if m == 'POST' else r)(inner(m, p, b))
+
+    GOOD = {'cause': 'HQ-Agent has two different values.', 'remediation': 'Keep a single HQ-Agent line.'}
 
     def authorize(self, notes, model=None):
         self.asana.task.return_value = {'name': 'T', 'notes': notes}
@@ -449,7 +519,8 @@ class ConfigParkAdvisorTests(AdvisorBoundaryTests):
     def dispatched(self):
         return [c for c in self.hub.call.call_args_list if c.args[0] == 'POST']
 
-    GOOD = {'cause': 'HQ-Agent has two different values.', 'remediation': 'Keep a single HQ-Agent line.'}
+
+class ConfigParkAdvisorTests(ConfigParkFixture):
 
     def test_unresolved_error_one_call_then_idempotent_polls(self):
         model = Mock(return_value=reply(self.GOOD))
@@ -491,7 +562,7 @@ class ConfigParkAdvisorTests(AdvisorBoundaryTests):
         self.asana.move.assert_called_once_with('t', 'pl')
 
 
-class NotesRepairTests(ConfigParkAdvisorTests):
+class NotesRepairTests(ConfigParkFixture):
     """Unambiguous metadata-format errors are repaired under the existing Ready authorisation (no owner rearm)."""
     BAD = 'Scope text\nHQ-Worker: worker-1. Require the host / ssh:coordinator:root for\nHQ-Agent: claude'
 
@@ -523,7 +594,7 @@ class NotesRepairTests(ConfigParkAdvisorTests):
         self.assertEqual(model.call_count, 1)
 
     def test_conflicting_or_ambiguous_or_widening_patches_are_refused_and_park(self):
-        for notes, patch in (('HQ-Worker: worker-1 or worker-2', {'key': 'HQ-Worker', 'value': 'worker-1'}),
+        for notes, repair in (('HQ-Worker: worker-1 or worker-2', {'key': 'HQ-Worker', 'value': 'worker-1'}),
                              ('HQ-Worker: nonsense', {'key': 'HQ-Worker', 'value': 'worker-2'}),
                              ('HQ-Access: please live change', {'key': 'HQ-Access', 'value': 'live-change'}),
                              ('HQ-Requires: x y', {'key': 'HQ-Requires', 'value': 'z'}),
@@ -531,7 +602,7 @@ class NotesRepairTests(ConfigParkAdvisorTests):
             self.journal.unlink(missing_ok=True)
             self.stories.clear()
             self.asana.set_notes.reset_mock()
-            self.authorize(notes, Mock(return_value=reply({**self.GOOD, 'patch': patch})))
+            self.authorize(notes, Mock(return_value=reply({**self.GOOD, 'patch': repair})))
             self.assertEqual(self.written(), [], notes)
             self.assertEqual(self.dispatched(), [], notes)
             self.asana.move.assert_called_once_with('t', 'pl')
@@ -548,7 +619,7 @@ class NotesRepairTests(ConfigParkAdvisorTests):
 
     def test_concurrent_owner_amendment_is_not_clobbered(self):
         # The live notes were already fixed by the owner between the poll and the repair: proceed, write nothing.
-        self.asana.task.side_effect = [{'name': 'T', 'notes': self.BAD}, {'name': 'T', 'notes': 'HQ-Worker: worker-1\nnew scope'}]
+        self.asana.task.side_effect = [{'name': 'T', 'notes': self.BAD}, {'name': 'T', 'notes': 'HQ-Worker: worker-1\nnew scope'}, {'name': 'T'}]
         self.asana.comment.reset_mock()
         with patch.object(advisor, 'ask', Mock(side_effect=AssertionError)):
             self.adapter.authorize('t', self.stories, self.EVENT, self.key, None)
@@ -557,7 +628,7 @@ class NotesRepairTests(ConfigParkAdvisorTests):
 
     def test_concurrent_edit_that_is_still_broken_is_repaired_from_the_live_text(self):
         self.asana.task.side_effect = [{'name': 'T', 'notes': 'HQ-Worker: worker-1. a'},
-                                       {'name': 'T', 'notes': 'owner edit\nHQ-Worker: worker-1. b'}]
+                                       {'name': 'T', 'notes': 'owner edit\nHQ-Worker: worker-1. b'}, {'name': 'T'}]
         with patch.object(advisor, 'ask', Mock(side_effect=AssertionError)):
             self.adapter.authorize('t', self.stories, self.EVENT, self.key, None)
         self.assertEqual(self.written(), ['owner edit\nHQ-Worker: worker-1\nb'])

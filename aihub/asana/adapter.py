@@ -18,10 +18,11 @@ from .completion import CompletionMixin
 from .advisor import AdvisorMixin
 from .amend import AmendMixin
 from .repair import RepairMixin
+from .stop import StopMixin
 
 
 class Adapter(RoutingMixin, ApprovalsMixin, AuthorizeMixin, HandoffMixin, CompletionMixin, AdvisorMixin, AmendMixin,
-              RepairMixin):
+              RepairMixin, StopMixin):
     def __init__(self, asana, hub, config, dry_run=False, now=utc_now):
         self.asana, self.hub, self.config, self.dry_run, self.now = asana, hub, config, dry_run, now
         self.project = str(config['project_gid'])
@@ -150,15 +151,19 @@ class Adapter(RoutingMixin, ApprovalsMixin, AuthorizeMixin, HandoffMixin, Comple
         at its next heartbeat) and leaves one comment. Unknown outcomes are never touched (reconcile instead).
         """
         if any(e.get('section') for e in self.errors):
+            self.actions.append({'action': 'stop-skipped', 'reason': 'a Ready/Running listing failed this cycle; retried next poll'})
             return
         status, reply = self.hub_call('GET', '/v1/assignments?request_key_prefix=' + urllib.parse.quote('asana:', safe=''))
         if status != 200:
             raise AdapterError(f'Coordinator assignment lookup: HTTP {status}')
         for row in reply.get('assignments', []):
             match = re.match(r'asana:(\d+):', row.get('request_key') or '')
-            if not match or row.get('state') not in self.ACTIVE or match.group(1) in seen:
+            tracked = self.ACTIVE + ('unknown', 'cancelled')
+            if not match or row.get('state') not in tracked or match.group(1) in seen:
                 continue
             task = match.group(1)
+            if row['state'] == 'cancelled' and not self.recent(row):
+                continue
             info = self.asana.task(task)
             member = next((m for m in info.get('memberships') or []
                            if str((m.get('project') or {}).get('gid')) == self.project), None)
@@ -169,6 +174,9 @@ class Adapter(RoutingMixin, ApprovalsMixin, AuthorizeMixin, HandoffMixin, Comple
                 continue  # listed after this cycle's section read
             where = next((self.names.get(k, k) for k, g in self.sections.items() if g == section), 'another section')
             aid = row['id']
+            if row['state'] in ('unknown', 'cancelled'):
+                self.acknowledge_stop(task, row, where)
+                continue
             self.actions.append({'action': 'cancel', 'task': task, 'assignment': aid})
             if self.dry_run:
                 continue
@@ -177,9 +185,27 @@ class Adapter(RoutingMixin, ApprovalsMixin, AuthorizeMixin, HandoffMixin, Comple
                 raise AdapterError(f'Coordinator cancel {aid}: {answer.get("error", code)}')
             self.comment_once(task, self.asana.stories(task), f'[hq-a{aid}:cancelled]',
                               f'HQ assignment {aid} cancelled: the task was moved to {where} while it was {row["state"]}. '
-                              'A running agent is stopped at its next heartbeat and its Git delivery is skipped; changes it already '
-                              'made on hosts stay. '
+                              'Stop requested: a running agent is stopped at its next heartbeat (a `stopped` comment follows when the coordinator '
+                              'confirms) and its Git delivery is skipped; changes it already made on hosts stay. '
                               'Move the task to Ready to run it again.')
+
+    def recent(self, row, hours=24):
+        try:
+            return (self.now() - parse_time(row['updated_at'])).total_seconds() < hours * 3600
+        except (KeyError, TypeError, ValueError):
+            return False
+
+    def acknowledge_stop(self, task, row, where):
+        """Once-only follow-up of a stop from the coordinator's state: `stopped` (final, report kept) or unknown effects."""
+        aid, stories = row['id'], self.asana.stories(task)
+        if row['state'] == 'unknown':
+            self.comment_once(task, stories, f'[hq-a{aid}:stop-unknown]',
+                              f'Could not stop HQ assignment {aid}: its effects are unknown (task is in {where}). Nothing was cancelled '
+                              'or replayed; check the host and reconcile it (`--command reconcile`).')
+        elif self.has_marker(stories, f'[hq-a{aid}:cancelled]'):
+            self.comment_once(task, stories, f'[hq-a{aid}:stopped]',
+                              f'HQ assignment {aid} stopped: state cancelled. Its report, artifacts and any changes already '
+                              'made are kept; nothing continues, recovers or is delivered from it. Move the task to Ready to run it again.')
 
     def config_error(self, task, stories, event, error, move=True, fix='Fix this field in the task notes', info=None):
         """Fixable, unexecuted configuration error: one actionable comment, then park in Planning.
@@ -228,6 +254,23 @@ class Adapter(RoutingMixin, ApprovalsMixin, AuthorizeMixin, HandoffMixin, Comple
                 and (s.get('new_section') or {}).get('gid') == self.sections['ready']
                 and parse_time(s['created_at']) >= self.since]
 
+    def revoked(self, task):
+        """True when a fresh read shows the task is no longer in Ready/Running (owner stop): no new work, no handoff.
+
+        The cycle's section read can be a minute old; dispatch, continuation, recovery and outcome handoff re-check here.
+        A task of another project, or one that cannot be placed, is not treated as revoked.
+        """
+        info = self.asana.task(task, fresh=True)
+        member = next((m for m in info.get('memberships') or []
+                       if str((m.get('project') or {}).get('gid')) == self.project), None)
+        if member is None:
+            return False
+        section = str((member.get('section') or {}).get('gid'))
+        if section in (self.sections.get('ready'), self.sections.get('running')):
+            return False
+        self.actions.append({'action': 'stop-skip', 'task': task, 'reason': 'task is no longer in Ready/Running'})
+        return True
+
     def assignments(self, task):
         prefix = urllib.parse.quote(f'asana:{task}:ready:', safe='')
         status, reply = self.hub_call('GET', f'/v1/assignments?request_key_prefix={prefix}')
@@ -241,7 +284,7 @@ class Adapter(RoutingMixin, ApprovalsMixin, AuthorizeMixin, HandoffMixin, Comple
         Any move into Ready, manual or by the adapter, counts. Running or an active (queued/deferred/leased/unknown)
         assignment is only synced, so a task is never taken by two workers. A finished assignment is first reported
         (which moves the task out of Ready unless a handoff keeps it waiting there). A task left in Ready without a
-        newer Ready move gets at most one automatic follow-up run (`after-a<id>`); if that fails it goes to Review.
+        newer Ready move gets at most one automatic follow-up run (`after-a<id>`); if that fails it goes to Failed.
         """
         stories = self.asana.stories(task)
         existing = self.assignments(task)
@@ -266,7 +309,7 @@ class Adapter(RoutingMixin, ApprovalsMixin, AuthorizeMixin, HandoffMixin, Comple
             self.comment_once(task, stories, f'[hq-a{aid}:no-rerun]',
                               f'Automatic follow-up assignment {aid} did not complete; not retried again. '
                               'Move the task to Ready to run it once more.')
-            self.act('move', task, {'to': 'Review', 'assignment': aid}, lambda: self.asana.move(task, self.sections['review']))
+            self.move_terminal(task, aid, 'failed')
             return
         else:
             # No recorded move (coalesced, before `since`, or left by the adapter): a stable synthetic identity.

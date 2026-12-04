@@ -118,3 +118,8 @@ class DeliveryGuard(base.GitDelivery):
 # Inherited fixtures only; the base class' own tests run in test_git_delivery.
 for _name in [n for n in dir(base.GitDelivery) if n.startswith('test_')]:
     setattr(DeliveryGuard, _name, None)
+
+
+# Inherited tests already run in their own module; this class only adds its own.
+for _name in [n for n in dir(base.GitDelivery) if n.startswith('test_')]:
+    setattr(DeliveryGuard, _name, None)

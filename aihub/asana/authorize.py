@@ -129,6 +129,10 @@ class AuthorizeMixin:
             body['not_before'] = not_before
         if previous:
             body['previous_assignment_id'] = int(previous['id'])
+        targets = [r for r in route['requirements'] if r.startswith(('worker:', 'ssh:'))]
+        gap = self.capability_gap(targets) if targets else None
+        if gap:  # an explicit target (pin, `ssh:` access) no registered worker offers must not run elsewhere: park, one comment
+            return self.config_error(task, stories, event, f'{gap["stop"]}.', fix=gap['action'].rsplit(', then', 1)[0])
         self.actions.append({'action': 'authorize', 'task': task, 'request_key': key,
                              'previous_assignment_id': body.get('previous_assignment_id'), 'not_before': not_before})
         if self.dry_run:
@@ -205,6 +209,8 @@ class AuthorizeMixin:
         return '\n\n'.join([head, *out]) if out else ''
 
     def submit(self, task, stories, event, body, route, not_before, workspace, blocked):
+        if self.revoked(task):
+            return 'stopped'  # stopped since this cycle began: nothing is queued; a new Ready move authorises again
         status, created = self.hub_call('POST', '/v1/tasks', {'capture_key': f'asana:{workspace}:{task}',
                                                                'title': f'Asana task {task}'})
         if status not in (200, 201):
