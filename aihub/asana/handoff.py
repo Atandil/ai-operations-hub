@@ -34,7 +34,7 @@ class HandoffMixin:
             if outcome and self.convergence_pending(aid):
                 return  # trusted receipts so far are complete; wait for Coordinator to converge (no AI, no new assignment)
             # Process exit 0 without a verified success claim is `incomplete`, not completed.
-            claim, held = self.claimed_outcome(aid) if state == 'completed' else ({}, False)
+            claim, held = self.claimed_outcome(aid) if state != 'cancelled' else ({}, False)
             shown = 'incomplete' if state == 'completed' and not held and claim.get('status') not in SUCCESS else state
             reason = (summary.get('state_reason') or '').lower()
             quota = any(term in reason for term in ('quota', 'rate limit', 'rate_limit', 'rate-limit', '429'))
@@ -58,14 +58,11 @@ class HandoffMixin:
                     self.comment_once(task, stories, f'[hq-a{aid}:no-continue]',
                                       f'Not continued: {stop}. Move the task to Ready to re-arm it.')
                 else:
-                    action = str(claim.get('owner_action') or '').strip() \
-                        or self.__dict__.get('routes', {}).get(aid, {}).get('action', '')
                     advice, recovering = self.advise(task, aid, state, claim, stop, held, stories)
                     target = self.escalation_target(aid, held)
                     advice += [] if recovering else self.advisor_digest(aid, target.capitalize())
                     self.review(task, stories, aid, shown,
-                                ([f'Your action: {action[:300]}'] if action else [])
-                                + [f'Not continued automatically: {stop}. Move the task to Ready to re-arm it.'] + advice)
+                                [f'Deterministic continuation withheld: {stop}.'] + advice)
                     if recovering:
                         return  # stays Running for the one recovery attempt
             else:
@@ -78,7 +75,7 @@ class HandoffMixin:
                     unreconciled = [f'Unknown effects not auto-reconciled: {stop}.']
                 else:
                     unreconciled = []
-                advice, recovering = ([], False) if outcome or state == 'cancelled' else self.advise(task, aid, state, claim, None, held, stories)
+                advice, recovering = ([], False) if outcome or state == 'cancelled' else self.advise(task, aid, 'unknown' if quota else state, claim, None, held, stories)
                 advice = unreconciled + advice
                 target = self.escalation_target(aid, held)
                 final = 'Done' if outcome else target.capitalize()

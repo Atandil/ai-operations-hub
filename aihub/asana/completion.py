@@ -74,43 +74,36 @@ class CompletionMixin:
             return ('no HQ-Outcome line' if not claim else f'outcome {claim.get("status")!r}') + '; not continued'
         action = str(claim.get('owner_action') or '').strip()
         if action and not reconcile_owner:
-            return f'owner action needed: {action[:300]}'
+            return f'worker reported an owner prerequisite (unverified): {action[:300]}'
         if not str(claim.get('error') or '').strip():
             return 'the incomplete outcome names no underlying error'
-        unknown = claim.get('effects') not in CONTINUE_EFFECTS  # continues as a non-mutating reconciliation (see note)
-        if not unknown and not any(str(c).strip() for c in claim.get('completed') or []) and not self.needs_reroute(claim, aid):
+        old = self.assignment_view(aid)['assignment']
+        route = self.continuation_route(claim, aid, old)
+        self.__dict__.setdefault('routes', {})[aid] = route
+        if route['stop']:
+            return route['stop']
+        if claim.get('effects') in CONTINUE_EFFECTS and not any(str(c).strip() for c in claim.get('completed') or []) \
+                and route['requirements'] == list(old['requirements']):
             return 'no completed step (no meaningful progress)'
-        key = self.assignment_view(aid)['assignment']['request_key']
         error = re.sub(r'[^a-z0-9]+', '-', str(claim['error']).lower()).strip('-')
-        route = self.__dict__.setdefault('routes', {})[aid] = self.continuation_route(claim, aid)
+        key = old['request_key']
         for previous in re.findall(r'-[ca](\d+)', key):
             prior, _ = self.claimed_outcome(int(previous))
             prior_error = re.sub(r'[^a-z0-9]+', '-', str(prior.get('error') or '').lower()).strip('-')
             if not prior_error:
                 return 'previous continuation error unavailable; cannot safely establish a distinct error'
             # The same error is a repeat only on the same route: a newly validated capability (another worker) is a different method.
-            if error == prior_error and not route['stop'] \
+            if error == prior_error \
                     and set(route['requirements']) <= set(self.assignment_view(int(previous))['assignment']['requirements']):
                 return 'this error was already continued in this Ready move'
         return route['stop']
 
-    def needs_reroute(self, claim, aid):
-        """A conclusive routing gap: valid canonical `needs` that add a requirement a registered worker offers.
-
-        Needs no progress and no AI (nothing ran that could be lost); a stopped or unchanged route is not one.
-        """
-        route = self.continuation_route(claim, aid)
-        return not route['stop'] and route['requirements'] != list(self.assignment_view(aid)['assignment']['requirements'])
-
-    def continuation_route(self, claim, aid):
-        """Requirements for the continuation: the original set plus validated canonical `needs` of the claim.
-
-        Malformed needs stop (never dropped silently). A permanent capability mismatch (no registered worker
-        offers the full set, or the pin prevents it) stops with one concrete owner action; an offline or busy
-        worker is only temporary, so the continuation is queued as usual.
-        """
-        old = self.assignment_view(aid)['assignment']
+    def continuation_route(self, claim, aid, old=None):
+        """Normalise capability hints, preserving the original route for unknown effects."""
+        old = old if old is not None else self.assignment_view(aid)['assignment']
         reqs = list(old['requirements'])
+        if claim.get('effects') not in CONTINUE_EFFECTS:
+            return {'stop': None, 'requirements': reqs}
         needs = claim.get('needs')
         if needs in (None, []):
             needs = self.inferred_needs(claim, reqs)  # omitted needs: a label the evidence names and a registered worker offers
@@ -119,18 +112,34 @@ class CompletionMixin:
             return {'stop': None, 'requirements': reqs + needs}
         if isinstance(needs, str) and needs.strip():
             needs = [needs]  # a single label string equals a one-element list; same validation follows
-        bad = [needs] if not isinstance(needs, list) else [n for n in needs if not isinstance(n, str) or n != registry.canonical_capability(n)
-               or (n not in INTEGRATION_REQUIREMENTS and not registry.TYPED_REQUIREMENT.fullmatch(n))]
-        if bad or len(needs) > 8:
-            shown = json.dumps(bad or needs)[:200]
-            return {'stop': f'malformed needs {shown} in HQ-Outcome (use canonical labels, max 8)',
-                    'action': f'Fix the needs the agent reported ({shown}) or add the missing capability to the task, then move it to Ready.'}
-        reqs += [n for n in dict.fromkeys(needs) if not registry.capability_satisfied(n, reqs)]
+        workers = self.registered_workers()
+        normalized = [registry.canonical_capability(n.strip()) for n in needs if isinstance(n, str)] if isinstance(needs, list) else []
+        if not isinstance(needs, list) or len(needs) != len(normalized) or len(needs) > 8 or any(
+                not self.routable_label(n, workers) for n in normalized):
+            return {'stop': f'malformed or unregistered needs {json.dumps(needs)[:200]} in HQ-Outcome',
+                    'requirements': reqs}
+        reqs += [n for n in dict.fromkeys(normalized) if not registry.capability_satisfied(n, reqs)]
         if len(reqs) > 20:
             return {'stop': 'continuation requirements exceed the Coordinator limit of 20 labels',
                     'action': 'Reduce the task requirements, then move it to Ready.'}
-        gap = self.capability_gap(reqs)
+        gap = self.capability_gap(reqs, workers)
         return {**gap, 'requirements': reqs} if gap else {'stop': None, 'requirements': reqs}
+
+    @staticmethod
+    def routable_label(label, workers):
+        if not label or label.startswith(('health:', 'worker:')):
+            return False
+        return (label in INTEGRATION_REQUIREMENTS or bool(registry.TYPED_REQUIREMENT.fullmatch(label))
+                or any(label in (w.get('capabilities') or []) for w in workers))
+
+    def registered_workers(self):
+        status, reply = self.hub_call('GET', '/v1/workers')
+        workers = reply.get('workers') if status == 200 and isinstance(reply, dict) else None
+        return [w for w in workers or [] if isinstance(w, dict) and w.get('worker_key')]
+
+    @staticmethod
+    def worker_capabilities(worker):
+        return [*(worker.get('capabilities') or []), f'worker:{worker["worker_key"]}']
 
     def inferred_needs(self, claim, reqs):
         """Canonical ssh/sudo labels named in the outcome's own error/pending text that no current requirement covers and
@@ -138,21 +147,27 @@ class CompletionMixin:
         text = ' '.join(json.dumps(claim.get(k)) for k in ('error', 'pending', 'owner_action') if claim.get(k)).lower()
         found = [n for n in dict.fromkeys(re.findall(r'\b(?:ssh|sudo):[a-z0-9][a-z0-9._-]*:[a-z0-9][a-z0-9._-]*(?::[a-z0-9][a-z0-9._-]*)?', text))
                  if registry.TYPED_REQUIREMENT.fullmatch(n) and not registry.capability_satisfied(n, reqs)]
-        return [n for n in found[:4] if not self.capability_gap(reqs + [n])]
+        if not found:
+            return []
+        workers = self.registered_workers()
+        needs = []
+        for label in found[:4]:
+            if workers and not self.capability_gap(reqs + needs + [label], workers):
+                needs.append(label)
+        return needs
 
-    def capability_gap(self, reqs):
+    def capability_gap(self, reqs, workers=None):
         """None, or {'stop', 'action'} when no registered worker can ever offer the full requirement set.
 
         Shared by the first dispatch (explicit targets such as a pin or `ssh:` access must not fall through to another
         host) and by continuations. An offline or busy worker is temporary and is not a gap.
         """
-        status, reply = self.hub_call('GET', '/v1/workers')
-        workers = reply.get('workers') if status == 200 and isinstance(reply, dict) else None
+        workers = self.registered_workers() if workers is None else workers
         if not workers:
             return None  # worker list unavailable: the coordinator matches at claim time
         gaps = {}
         for w in workers:
-            have = list(w.get('capabilities') or []) + [f'worker:{w.get("worker_key")}']
+            have = self.worker_capabilities(w)
             gaps[w['worker_key']] = [r for r in reqs if not registry.capability_satisfied(r, have)]
         if any(not g for g in gaps.values()):
             return None

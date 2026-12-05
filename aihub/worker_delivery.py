@@ -312,26 +312,34 @@ class DeliveryMixin:
             shutil.rmtree(scratch, ignore_errors=True)
 
     def check_candidate(self, tree, files, timeout=180):
-        """Pre-integration gate on the actual merge tree (current main + this change): Ruff with the repo's ruff.toml
-        on the changed Python files, then the changed tests/test_*.py modules. Nothing is pushed on failure; the
-        error is bounded and actionable, and the normal continuation fixes it. Opt-in (`--pre-integration-check`); the
-        lint step is skipped (noted on stderr) when ruff is absent."""
-        py = [f for f in files if f.endswith('.py') and (tree / f).exists()]
+        """Proportionate gate on the actual merge tree (current main + this change). Always: changed Python files must
+        compile (nothing is executed). Opt-in (`--pre-integration-check`): the changed tests/test_*.py modules must pass.
+        Lint is advisory only: Ruff findings are printed to stderr when ruff is installed and never block delivery.
+        Nothing is pushed on failure; the bounded error feeds the normal continuation."""
+        py = [f for f in files if f.endswith('.py') and (tree / f).is_file() and not (tree / f).is_symlink()]
+        for name in py:
+            try:
+                compile((tree / name).read_bytes(), name, 'exec')
+            except (SyntaxError, ValueError) as exc:
+                raise dispatch.Error(f'SyntaxError in the merge with current main: {exc}; no change pushed') from None
         if not py or not getattr(self, 'pre_integration_check', False):
             return
-        ruff = [shutil.which('ruff')] if shutil.which('ruff') else [sys.executable, '-m', 'ruff']
         mods = [f'tests.{Path(f).stem}' for f in py if re.fullmatch(r'tests/test_\w+\.py', f)]
-        for cmd in ([*ruff, 'check', *py], *([[sys.executable, '-m', 'unittest', *mods]] if mods else [])):
+        ruff = [shutil.which('ruff')] if shutil.which('ruff') else [sys.executable, '-m', 'ruff']
+        try:
+            lint = subprocess.run([*ruff, 'check', *py], cwd=tree, capture_output=True, text=True, timeout=timeout)
+            if lint.returncode and 'No module named ruff' not in lint.stdout + lint.stderr:
+                print('advisory lint findings (not blocking):\n' + (lint.stdout + lint.stderr).strip()[-1200:], file=sys.stderr)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        if mods:
             try:
-                run = subprocess.run(cmd, cwd=tree, capture_output=True, text=True, timeout=timeout)
+                run = subprocess.run([sys.executable, '-m', 'unittest', *mods], cwd=tree, capture_output=True, text=True, timeout=timeout)
             except subprocess.TimeoutExpired:
-                raise dispatch.Error(f'Pre-integration check timed out: {cmd[-1]}; no change pushed') from None
-            out = (run.stdout + run.stderr).strip()
-            if run.returncode and 'No module named ruff' in out:
-                print('pre-integration lint skipped: ruff not installed', file=sys.stderr)
-                continue
+                raise dispatch.Error('Pre-integration tests timed out; no change pushed') from None
             if run.returncode:
-                raise dispatch.Error(f'Pre-integration check failed on the merge with current main; no change pushed:\n{out[-1200:]}')
+                raise dispatch.Error('Pre-integration tests failed on the merge with current main; no change pushed:\n'
+                                     + (run.stdout + run.stderr).strip()[-1200:])
 
     def integrate(self, workdir, assignment, attempt, delivery):
         """Merge the verified task branch into origin/main without force; read main back from the remote."""

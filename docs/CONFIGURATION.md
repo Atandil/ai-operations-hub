@@ -55,7 +55,7 @@ otherwise it behaves as disabled:
 | `timeout`, `max_tokens`, `copilot_timeout` | Bounds for one model call. |
 
 The model sees a scrubbed case summary, never credentials; its reply is validated against a schema and must quote verbatim evidence before any
-recovery assignment is queued. At most two calls are made per case.
+recovery assignment is queued. Worker placement is validated against the registered workers and the task's requirements; at most two calls are made per case (the second only to correct a placement the validator rejected).
 
 ## Worker
 
@@ -67,7 +67,7 @@ python3 -m aihub.worker_client --url https://hub.example.org --token-file /etc/a
 
 `--check` prints local readiness (CLI versions, login state, repo) with no network use. One invocation is one poll
 cycle; run it from a timer (`deploy/systemd/`). Opt-in switches: `--agent-shell` (let Claude run shell commands),
-`--deploy-hook NAME=PATH`, `--pre-integration-check` (before merging to main, run Ruff if installed and the changed `tests/test_*.py` modules on the merge tree),
+`--deploy-hook NAME=PATH`, `--pre-integration-check` (before merging to main, run the changed `tests/test_*.py` modules on the merge tree; Ruff, if installed, is advisory and never blocks. Changed Python files must always compile),
 `--github-token-file`, `--advertise-ssh-config`,
 `--allow-loopback-http` (loopback only). Install the agent CLI and log in **as the worker user** first; Hub never
 copies or reads CLI credentials.

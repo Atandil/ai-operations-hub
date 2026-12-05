@@ -171,27 +171,33 @@ class GitDelivery(unittest.TestCase):
         self.assertIn('conflict', self.record(extra)['integration_error'])
         self.assertEqual(self.main(), before)
 
-    def test_pre_integration_lint_blocks_a_failing_candidate(self):
+    def test_lint_findings_never_block_integration(self):
         self.worker.pre_integration_check = True
-        self.skipTest('ruff not installed') if not (shutil.which('ruff') or subprocess.run([sys.executable, '-m', 'ruff', '--version'], capture_output=True).returncode == 0) else None
-        workdir, artifacts = self.task_branch('aihub/bad.py', 'import os\n')
+        workdir, artifacts = self.task_branch('aihub/bad.py', 'import os\nprint(undefined_name)\n')
+        self.assertEqual(self.deliver(workdir, artifacts)[:2], ('completed', None))
+
+    def test_syntax_error_is_refused_and_main_unchanged(self):
+        workdir, artifacts = self.task_branch('aihub/broken.py', 'def f(:\n')
         before = self.main()
         status, error, extra = self.deliver(workdir, artifacts)
         self.assertEqual(status, 'failed')
-        self.assertIn('Pre-integration check failed', self.record(extra)['integration_error'])
-        self.assertIn('F401', self.record(extra)['integration_error'])
+        self.assertIn('SyntaxError', self.record(extra)['integration_error'])
         self.assertEqual(self.main(), before)
 
-    def test_pre_integration_check_is_off_by_default(self):
-        workdir, artifacts = self.task_branch('aihub/bad.py', 'import os\n')
+    BAD_TEST = 'import unittest\n\nclass T(unittest.TestCase):\n    def test_x(self):\n        self.fail("boom")\n'
+
+    def test_failing_changed_test_is_ignored_unless_check_enabled(self):
+        workdir, artifacts = self.task_branch('tests/test_bad.py', self.BAD_TEST)
         self.assertEqual(self.deliver(workdir, artifacts)[:2], ('completed', None))
 
-    def test_pre_integration_lint_passes_a_clean_candidate(self):
+    def test_failing_changed_test_blocks_when_check_enabled(self):
         self.worker.pre_integration_check = True
-        workdir, artifacts = self.task_branch('aihub/good.py', 'import os\n\nprint(os.name)\n')
+        workdir, artifacts = self.task_branch('tests/test_bad.py', self.BAD_TEST)
+        before = self.main()
         status, error, extra = self.deliver(workdir, artifacts)
-        self.assertEqual((status, error), ('completed', None))
-        self.assertEqual(git('show', 'main:aihub/good.py', cwd=self.origin), 'import os\n\nprint(os.name)')
+        self.assertEqual(status, 'failed')
+        self.assertIn('boom', self.record(extra)['integration_error'])
+        self.assertEqual(self.main(), before)
 
     def test_integrate_off_never_touches_main(self):
         workdir, artifacts = self.task_branch()

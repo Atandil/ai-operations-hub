@@ -26,6 +26,7 @@ import urllib.request
 import uuid
 
 from aihub import asana_adapter, dispatch, worker_client
+from aihub.asana import advisor
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -993,6 +994,60 @@ class WorkerProtocolTests(unittest.TestCase):
         self.assertIn('Read prerequisite artifacts from Git commit', brief)
         self.adapter(asana).run_once()
         self.assertEqual(len(self.asana_assignments(dep)), 1)
+
+    def test_recovery_corrects_placement_and_only_the_selected_worker_can_claim(self):
+        # Both workers can reach the remote host. Selecting a worker is a separate dispatch constraint.
+        for worker in ('worker-1', 'worker-2'):
+            self.assertEqual(self.call(worker, 'POST', '/v1/worker/register',
+                                       {'capabilities': ['repo:ai-ops-hub', 'git-worktree', 'ssh:fixture:root']})[0], 200)
+        gid, asana = uuid.uuid4().hex[:10], FakeAsana()
+        asana.add(gid, 'Complete remaining readback', 'Verify recorded proof.\nHQ-Integrate: off')
+        asana.owner_move(gid, 'Ready')
+        token = Path(self.tmp) / 'fake-advisor-token'
+        token.write_text('fixture-token')
+        config = {'enabled': True, 'journal': str(Path(self.tmp) / f'advisor-{gid}.jsonl'),
+                  'url': 'http://fixture.invalid', 'token_file': str(token)}
+        hub = self.adapter(asana, recovery_advisor=config)
+        hub.run_once()
+        original = self.claim('worker-1')
+        self.assertIsNotNone(original.get('assignment'), original)
+        hub.run_once()
+        self.assertEqual(asana.tasks[gid]['section'], 'Running')
+
+        def report(worker, ticket, text):
+            content = text.encode()
+            path = f"/v1/worker/attempts/{ticket['attempt_id']}/artifacts"
+            artifact = {'fencing_token': ticket['fencing_token'], 'name': 'report.md', 'media_type': 'text/markdown',
+                        'sha256': hashlib.sha256(content).hexdigest(), 'content_base64': base64.b64encode(content).decode()}
+            self.assertEqual(self.call(worker, 'POST', path, artifact)[0], 201)
+            self.assertEqual(self.complete(worker, ticket, artifacts=['report.md'])[0], 201)
+
+        evidence = 'The current worker cannot read the target.'
+        report('worker-1', original, evidence + '\nHQ-Outcome: ' + json.dumps({
+            'status': 'incomplete', 'error': 'target_unreachable', 'completed': [],
+            'pending': ['Verify target proof'], 'effects': 'none',
+        }))
+        advice = {'actual_blocker': evidence, 'blocker_kind': 'capability_or_routing_gap', 'supporting_evidence': [evidence],
+                  'owner_free_path': True, 'next_action': 'routine_repair', 'action_detail': 'Use the alternate worker to verify proof.',
+                  'capability_needed': 'unseen:capability', 'policy_permits': True, 'owner_needed': False, 'confidence': 0.8}
+        first = {'status': 200, 'model': advisor.ROUTES[0]['model'], 'content': json.dumps(advice)}
+        second = {**first, 'content': json.dumps({**advice, 'route_id': 'worker-2', 'capability_needed': 'ssh:fixture:root'})}
+        with patch.object(advisor, 'ask', side_effect=[first, second]) as model:
+            hub.run_once()
+            hub.run_once()
+        self.assertEqual(model.call_count, 2)
+        self.assertEqual(len(self.asana_assignments(gid)), 2)
+        self.assertEqual(asana.tasks[gid]['section'], 'Running')
+        self.assertIsNone(self.claim('worker-1').get('assignment'))
+        continued = self.claim('worker-2')
+        body = self.get(continued['assignment']['id'])['assignment']
+        self.assertEqual(body['previous_assignment_id'], original['assignment']['id'])
+        self.assertIn('worker:worker-2', body['requirements'])
+        self.assertIn('Pending: ["Verify target proof"]', body['brief'])
+        report('worker-2', continued, 'Result verified.\nHQ-Outcome: {"status":"success"}')
+        hub.run_once()
+        self.assertEqual(asana.tasks[gid]['section'], 'Done')
+        self.assertEqual(len(self.asana_assignments(gid)), 2)
 
     def test_asana_start_time_becomes_not_before(self):
         gid = uuid.uuid4().hex[:10]

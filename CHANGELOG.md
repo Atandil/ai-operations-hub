@@ -2,6 +2,29 @@
 
 Dates are the publication date (UTC). The public edition is a portable subset of the creator's private installation; each entry lists only what was ported, tested here and is safe to publish. Client integrations, private hosts, credentials, internal records and operational notification code are never included.
 
+## 2026-12-05
+
+Simplifies the delivery gate and makes Recovery Advisor worker placement validated and enforced.
+
+### Changes and benefits
+
+- **Lint never blocks delivery.** Ruff findings are advisory only (printed when ruff is installed); a worker without Ruff or `pip` delivers exactly as before. The merge-tree check now always compiles the changed Python files (nothing is executed) and refuses a syntax error, with main unchanged. The functional check, the changed `tests/test_*.py` modules, stays opt-in (`--pre-integration-check`) and blocks only on a failing test.
+- **Validated worker selection.** The Advisor now picks a `route_id` from the registered workers whose capabilities satisfy the task's original (or newly amended) requirements; invented or unsatisfiable capabilities are rejected. The selected worker is added as a `worker:` requirement, so only that worker can claim the recovery attempt (covered by a coordinator-to-claim protocol test). An inferred placement is never mistaken for an owner requirement on later recoveries.
+- **One bounded correction.** If the validator rejects a proposed placement and an unused alternative exists, the Advisor gets exactly one further call with the validator's reason before dispatch (at most two calls per case; the intent is journalled first, so a crash never asks twice).
+- **Simpler continuation routing.** `needs` labels are normalised (case and whitespace) and must be known to a registered worker; malformed or unregistered needs stop with one precise reason instead of a prescribed owner action. Unknown effects keep their original route. Stale per-case "Your action" wording was removed, and an owner prerequisite reported by an agent is described as unverified.
+- **Amendments and recoveries.** A recovery attempt's brief is rebuilt from the original scope plus the latest owner amendment, so recovery evidence cannot displace owner scope, and a changed owner directive re-routes the recovery. An owner move during an Advisor call is honoured.
+
+### Compatibility
+
+- No database migration, protocol change or packaging change. Upgrade the adapter; the coordinator is unaffected.
+- Behaviour change: Ruff findings no longer block integration, and a syntax error now does. Existing configurations keep working.
+
+### Limitations
+
+- Verified offline with the public test suite (284 tests) and a clean Docker Compose run; the Advisor and Asana paths use fixtures, not live services.
+- The optional exclusion of command-only SSH aliases from advertised capabilities is not ported; SSH config aliases remain opt-in via `--advertise-ssh-config`.
+- Client integrations, notifications, monitors, n8n workflows and the OpenRouter extraction job remain in the private installation and are not distributed. No other recent private change was judged generally useful.
+
 ## 2026-12-04
 
 Ports the recovery, stop and delivery-proof behaviour that has stabilised in the original installation since the 2026-12-01 release.

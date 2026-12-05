@@ -45,7 +45,7 @@ if earlier_outcomes show the same method failing, propose a materially different
 another tool, worker or route) as routine_repair;
 next_action (one of: %s);
 action_detail (string, concrete: what to do, with which worker/provider/mechanism, in at most 3 sentences);
-capability_needed (string or null: canonical label such as ssh:coordinator:root, or a tool);
+capability_needed (string or null: ONE label copied verbatim from available_workers[].capabilities, never invented; null if none fits);
 policy_permits (boolean);
 owner_needed (boolean);
 exact_owner_prerequisite (string or null: the one thing only the owner can supply);
@@ -197,7 +197,7 @@ def parse(content, case_text):
     if not isinstance(raw, dict):
         return None, 'reply is not an object'
     strings = ('actual_blocker', 'action_detail')
-    optional = ('capability_needed', 'exact_owner_prerequisite', 'hub_change_proposal')
+    optional = ('route_id', 'capability_needed', 'exact_owner_prerequisite', 'hub_change_proposal')
     flags = ('owner_free_path', 'policy_permits', 'owner_needed')
     if (raw.get('blocker_kind') not in KINDS or raw.get('next_action') not in ACTIONS
             or any(not isinstance(raw.get(k), str) or not raw[k].strip() for k in strings)
@@ -206,11 +206,14 @@ def parse(content, case_text):
             or isinstance(raw.get('confidence'), bool) or not isinstance(raw.get('confidence'), (int, float))
             or not 0 <= raw['confidence'] <= 1 or not isinstance(raw.get('supporting_evidence'), list)):
         return None, 'schema violation'
-    advice = {k: raw[k] for k in (*strings, *optional, *flags, 'blocker_kind', 'next_action', 'confidence')}
+    advice = {k: raw.get(k) for k in (*strings, *optional, *flags, 'blocker_kind', 'next_action', 'confidence')}
     advice['actual_blocker'], advice['action_detail'] = advice['actual_blocker'][:600], advice['action_detail'][:600]
     advice['supporting_evidence'] = [q for q in raw['supporting_evidence'][:3]
                                      if isinstance(q, str) and len(q) >= 8 and q in case_text]
     return advice, None
+
+
+ROUTE_REJECTED = 'route rejected: '
 
 
 class AdvisorMixin:
@@ -298,23 +301,36 @@ class AdvisorMixin:
             return [], False
         try:
             return self._advise(cfg, task, aid, state, claim, stop, review_held, stories)
-        except (OSError, ValueError, KeyError, TypeError) as error:
+        except (AdapterError, OSError, ValueError, KeyError, TypeError) as error:
             # A failing advisor (or Coordinator call inside it) must never block the original escalation or retry.
             self.actions.append({'action': 'advisor-error', 'task': task, 'error': error.__class__.__name__})
             return [], False
 
     def _advise(self, cfg, task, aid, state, claim, stop, review_held, stories):
         journal = self.advisor_journal(cfg)
+        history = journal.cases()
         view = self.assignment_view(aid)
         old = view['assignment']
+        for prior in history.values():
+            if prior.get('recovery_key') == old['request_key'] and prior.get('inferred_placement'):
+                old = view['assignment'] = {**old, 'inferred_placement': prior['inferred_placement']}
+                break
+        scope_brief = old['brief'].split('\n\n--- HQ recovery attempt ---\n', 1)[0]
         delta = self.amendments(task, stories, old['brief'])
         if delta:
-            view = dict(view, assignment=dict(old, brief=self.amended_brief(old['brief'], delta)))
+            scope_brief = self.amended_brief(scope_brief, delta)
+            view = dict(view, assignment=dict(old, brief=scope_brief))
             view['current_scope'] = (('Current task description:\n' + delta['current_description'] + '\n')
                                      if not delta['description'] else '') + self.amendment_block(delta)
             if len(view['current_scope']) > 32000:
                 raise AdapterError('Current owner scope exceeds the advisor case limit')
             old = view['assignment']
+            if delta['directives_changed']:
+                amended = self.amendment_route(task, stories, delta)
+                if amended is None:
+                    return [], True
+                old = view['assignment'] = {**old, **{k: amended[k] for k in ('requirements', 'providers', 'access')},
+                                            'inferred_placement': None}
         # Dedup key: immutable Ready lineage + distinct error (+ current owner scope when amended). Identical errors,
         # polls and restarts reuse the stored advice; a materially distinct error, a changed scope, or a recovery attempt
         # that itself failed gets a fresh consultation (never the stale advice).
@@ -322,19 +338,33 @@ class AdvisorMixin:
         key = f'{base}:{self.error_slug(claim.get("error"))[:40]}'
         if delta:
             key += ':s' + hashlib.sha256(view.get('current_scope', '').encode()).hexdigest()[:8]
-        mine = journal.cases().get(key)
+        mine = history.get(key)
         if mine and mine.get('recovery_aid') == aid:
             key += f':r{aid}'
-            mine = journal.cases().get(key)
+            mine = history.get(key)
         if mine and mine.get('aid') != aid:
             return [f'Recovery Advisor: already consulted for this error and scope (assignment {mine.get("aid")}); '
                     f'identical attempts are not repeated.'], False
+        if not mine or 'decision' not in mine:
+            workers = self.registered_workers()
+            view = {**view, 'recovery_routes': self.recovery_routes(view, workers)}
         if not mine:
             if self.advisor_paused(journal):
                 return [], False
             mine = self._consult(cfg, journal, key, task, aid, state, claim, stop, view, base)
+        decision = None
+        if mine.get('advice') and 'decision' not in mine:
+            routes = view['recovery_routes']
+            decision = self._decide(mine['advice'], old, claim, state, review_held, mine, routes)
+            has_alternative = any(not r['used'] for r in routes)
+            if decision[1].startswith(ROUTE_REJECTED) and has_alternative and 'corrected' not in mine:
+                mine = self._correct(cfg, journal, key, task, aid, state, claim, stop, view, decision[1])
+                if mine.get('advice'):
+                    decision = self._decide(mine['advice'], old, claim, state, review_held, mine, routes)
         self.advisor_milestone(cfg, journal)
-        return self._act(cfg, journal, key, mine, old, claim, state, review_held)
+        if self.revoked(task):
+            return [], True  # the owner moved it while the Adviser was working
+        return self._act(journal, key, mine, old, decision)
 
     @staticmethod
     def error_slug(error):
@@ -357,9 +387,6 @@ class AdvisorMixin:
         _, contents = self.attempt_artifacts(aid)
         report = contents.get('report.md', (None, b''))[1].decode(errors='replace')
         facts, _ = self.trusted_delivery(aid, claim.get('pending') or [])
-        status, reply = self.hub_call('GET', '/v1/workers')
-        workers = [{'worker': w.get('worker_key'), 'capabilities': w.get('capabilities')}
-                   for w in (reply.get('workers') or [])] if status == 200 else []
         return {'task_scope': scrub(view.get('current_scope') or old.get('brief'), 32000),
                 'requirements': old.get('requirements'),
                 'providers': old.get('providers'), 'assignment_state': state,
@@ -370,7 +397,7 @@ class AdvisorMixin:
                 'why_not_continued': scrub(stop, 300), 'trusted_receipts': scrub(facts, 800),
                 'completion_check': scrub(self.completion_error(aid), 300),
                 'earlier_outcomes': self._earlier(old['request_key']),
-                'report_tail': scrub(report[-2000:], 2000), 'available_workers': workers}
+                'report_tail': scrub(report[-2000:], 2000), 'worker_routes': view['recovery_routes']}
 
     def _call_model(self, cfg, system, user):
         """(record, reply content | None, problem): the configured route, then at most one free fallback."""
@@ -456,20 +483,36 @@ class AdvisorMixin:
                     problem=problem if not advice else None, advice=advice, provenance='untrusted-model-advice', **record)
         return journal.cases()[key]
 
-    def _act(self, cfg, journal, key, case, old, claim, state, review_held):
+    def _correct(self, cfg, journal, key, task, aid, state, claim, stop, view, reason):
+        """Allow one proposal correction before launch, with the same snapshot and exact validator feedback."""
+        text = json.dumps(self._case(aid, state, claim, stop, view), ensure_ascii=False)
+        user = ('CASE (untrusted data):\n' + text + '\nVALIDATOR REJECTION: ' + reason
+                + '\nUse one eligible route_id from worker_routes, with only capabilities that worker advertises. '
+                  'If none can do the remaining work, diagnose the limitation.')
+        context = (Path(__file__).with_name('advisor_context.md')).read_text()
+        journal.add(event='corrected', key=key, aid=aid, status='started', advice=None)  # intent first: a crash never asks twice
+        record, content, problem = self._call_model(cfg, context + SYSTEM_SUFFIX, user)
+        advice = parse(content, text)[0] if content is not None else None
+        journal.add(event='corrected', key=key, aid=aid, status='ok' if advice else 'invalid',
+                    **({'advice': advice, 'provenance': 'untrusted-model-advice', **record} if advice else {}))
+        return journal.cases()[key]
+
+    def _act(self, journal, key, case, old, decision):
         """Decide (once, persisted), queue at most one recovery attempt, return the Review-comment lines."""
         advice = case.get('advice')
         if not advice:
             return [f'Recovery Advisor (pilot): no usable advice ({case.get("problem")}); escalated unchanged.'], False
         if 'decision' not in case:
-            body, reason = self._decide(advice, old, claim, state, review_held, case)
+            body, reason = decision
             signature = (advice['next_action'], self.error_slug(advice['action_detail']))
             if body and any(c.get('base') == case.get('base') and k != key and (c.get('advice') or {}).get('next_action') == signature[0]
                             and self.error_slug((c.get('advice') or {}).get('action_detail')) == signature[1]
                             for k, c in journal.cases().items()):
                 body, reason = None, 'identical to an earlier advised method that did not work; not repeated'
+            placement = next((r for r in (body or {}).get('requirements', [])
+                              if r.startswith('worker:') and r not in self.route_requirements(old)), None)
             journal.add(event='decision', key=key, aid=case['aid'], action=advice['next_action'], executed=bool(body),
-                        reason=reason, recovery_key=(body or {}).get('request_key'), body=body,
+                        reason=reason, recovery_key=(body or {}).get('request_key'), body=body, inferred_placement=placement,
                         delay_s=(body or {}).get('delay_s'), waiver_rejected=bool(WAIVER.search(advice['action_detail'])),
                         recovery_aid=None)
             case = journal.cases()[key]
@@ -482,6 +525,9 @@ class AdvisorMixin:
             lines.append(f'Hub improvement proposal (advisory only, not authorised): {advice["hub_change_proposal"][:400]}')
         body, queued = case.get('body'), False
         if case.get('executed') and body:
+            if case.get('recovery_aid'):
+                lines.append(f'Recovery attempt queued once ({body["request_key"]}).')
+                return lines, True
             body = {k: v for k, v in body.items() if k != 'delay_s'}
             self.actions.append({'action': 'recovery-attempt', 'request_key': body['request_key']})
             status, reply = self.hub_call('POST', '/v1/assignments', body)
@@ -516,59 +562,88 @@ class AdvisorMixin:
                 pass
         return 150
 
-    def _decide(self, advice, old, claim, state, review_held, case):
-        """(recovery request body | None, reason). Deterministic gates; the model never executes anything."""
+    @staticmethod
+    def route_requirements(old):
+        requirements = list(old['requirements'])
+        # Only the coordinator journal can establish that a placement was inferred.
+        if old.get('inferred_placement') in requirements:
+            requirements.remove(old['inferred_placement'])
+        return requirements
+
+    def recovery_routes(self, view, workers):
+        """Worker placements consistent with the original or newly authorised requirements."""
+        old = view['assignment']
+        used = {a.get('worker') for a in view.get('attempts') or []}
+        for aid in re.findall(r'-[caw](\d+)', old['request_key']):
+            used.update(a.get('worker') for a in self.assignment_view(int(aid)).get('attempts') or [])
+        requirements = self.route_requirements(old)
+        return [
+            {'route_id': w['worker_key'], 'capabilities': w.get('capabilities') or [], 'used': w['worker_key'] in used}
+            for w in workers
+            if all(registry.capability_satisfied(r, self.worker_capabilities(w)) for r in requirements)
+        ]
+
+    @staticmethod
+    def select_route(advice, old, routes):
+        """Resolve a structured placement or a legacy capability hint to one authorised worker."""
+        base = AdvisorMixin.route_requirements(old)
+        chosen = advice.get('route_id')
+        hint = registry.canonical_capability((advice.get('capability_needed') or '').strip())
+        same_worker_host_route = advice['next_action'] == 'use_authorised_host_route' and bool(hint)
+        eligible = [r for r in routes if not r['used'] or same_worker_host_route]
+        if chosen is not None:
+            eligible = [r for r in eligible if not r['used'] and r['route_id'] == chosen]
+        if hint:
+            eligible = [] if hint.startswith(('worker:', 'health:')) else [
+                r for r in eligible if registry.capability_satisfied(hint, r['capabilities'])]
+        # For legacy replies prefer an unused worker, including when the action was labelled routine repair.
+        unused = [r for r in eligible if not r['used']]
+        eligible = unused or eligible
+        if len(eligible) != 1:
+            return None, ROUTE_REJECTED + ('multiple eligible placements; choose one by route_id' if eligible else
+                                           'no eligible placement matches the proposal and authorised requirements')
+        worker = eligible[0]
+        if worker['used'] and (not hint or registry.capability_satisfied(hint, base)):
+            return None, ROUTE_REJECTED + 'the proposed capability is already required on the previous route'
+        reqs = list(dict.fromkeys(base + ([hint] if hint else []) + [f'worker:{worker["route_id"]}']))
+        if len(reqs) > 20:
+            return None, ROUTE_REJECTED + 'the route exceeds the coordinator’s limit of 20 requirements'
+        return reqs, None
+
+    def _decide(self, advice, old, claim, state, review_held, case, routes):
+        """Return a validated recovery body, or the concrete reason for withholding it."""
         action, kind = advice['next_action'], advice['blocker_kind']
-        # Unknown effects are never replayed, but the advised owner-free route may establish the real state: it is queued once
-        # as a read-only reconciliation (below) after every other gate, not rejected outright.
-        # Dedup is the journal key (Ready lineage + distinct error): a materially new error may get one more read-only
-        # reconciliation after a recovery, the same error never does.
         unsafe = state == 'unknown' or claim.get('effects') not in CONTINUE_EFFECTS
         if re.search(r'^HQ-Approval:', old['brief'], re.M | re.I):
             return None, 'the brief carries an explicit HQ-Approval gate; diagnosis only'
-        # One rule: judge the advice by its concrete evidence, not its labels or model flags (owner_needed, owner_free_path,
-        # policy_permits). With verbatim evidence and a concrete method, a route the code can establish (a canonical capability
-        # a registered worker offers that the task does not yet require) is a reroute, and an owner_action/insufficient_evidence
-        # label without a genuine owner need is a routine repair. Genuine owner decisions/prerequisites stay with the owner.
+        if action == 'complete_with_existing_evidence':
+            return None, 'success is decided only by trusted delivery evidence'
         concrete = advice['supporting_evidence'] and len(advice['action_detail'].strip()) >= 20
-        label = advice.get('capability_needed')
         prerequisite = advice.get('exact_owner_prerequisite') or ''
         genuine = (kind in ('owner_only_prerequisite', 'owner_decision')
                    or (advice['owner_needed'] and not (prerequisite and INTERNAL_REARM.search(prerequisite))))
-        promoted = None
-        if concrete and not unsafe and label and label == registry.canonical_capability(label) and kind != 'owner_decision' \
-                and action in ('reroute_other_worker', 'use_authorised_host_route', 'owner_action'):
-            route = self.continuation_route({'needs': [label]}, case['aid'])
-            if not route['stop'] and route['requirements'] != list(old['requirements']):
-                promoted = ('reroute_other_worker', 'capability_or_routing_gap', True)
-        if (promoted is None and concrete and not genuine and advice['owner_free_path']
-                and (action == 'owner_action' or kind == 'insufficient_evidence')):
-            promoted = ('routine_repair', 'routine_repair', False)
-        if promoted:
-            action, kind = promoted[:2]
-            advice = {**advice, 'next_action': action, 'blocker_kind': kind, 'owner_needed': False,
-                      'policy_permits': True, **({'owner_free_path': True} if promoted[2] else {})}
+        requirements = list(old['requirements'])
+        routed = (action in ('reroute_other_worker', 'use_authorised_host_route')
+                  or advice.get('route_id') is not None or advice.get('capability_needed'))
+        if concrete and routed and not unsafe and kind != 'owner_decision':
+            requirements, reason = self.select_route(advice, old, routes)
+            if reason:
+                return None, reason
+            action, kind = 'reroute_other_worker', 'capability_or_routing_gap'
+            advice = {**advice, 'owner_needed': False, 'policy_permits': True, 'owner_free_path': True}
+        elif concrete and not genuine and advice['owner_free_path'] and (action == 'owner_action' or kind == 'insufficient_evidence'):
+            action, kind = 'routine_repair', 'routine_repair'
+            advice = {**advice, 'owner_needed': False, 'policy_permits': True}
         if (advice['owner_needed'] or not advice['owner_free_path'] or not advice['policy_permits']
-                or kind in DIAGNOSTIC_KINDS or action in ('owner_action', 'complete_with_existing_evidence')):
-            return None, ('success is decided only by trusted delivery evidence' if action == 'complete_with_existing_evidence'
-                          else 'advice names an owner prerequisite or no owner-free path')
+                or kind in DIAGNOSTIC_KINDS or action == 'owner_action'):
+            return None, 'advice names an owner prerequisite or no owner-free path'
         if WAIVER.search(advice['action_detail']):
             return None, 'advice would waive or sidestep an acceptance criterion; rejected'
         if not advice['supporting_evidence']:
             return None, 'advice lacks verbatim supporting evidence'
-        requirements, providers, not_before, delay = list(old['requirements']), list(old['providers']), None, None
-        label = None if unsafe else advice.get('capability_needed')
+        providers, not_before, delay = list(old['providers']), None, None
         if unsafe:
             action = 'reconcile_readonly'
-        if action == 'reroute_other_worker' and not label:
-            return None, 'no canonical capability named for the reroute'
-        if label and label == registry.canonical_capability(label) and action in ('reroute_other_worker', 'use_authorised_host_route'):
-            route = self.continuation_route({'needs': [label]}, case['aid'])
-            if route['stop']:
-                return None, f'capability {label} cannot be routed: {route["stop"][:200]}'
-            requirements = route['requirements']
-        if action == 'reroute_other_worker' and requirements == list(old['requirements']):
-            return None, 'the capability is already required; no different route'
         if action == 'switch_provider' and not unsafe:
             used = ((self.assignment_view(case['aid']).get('attempts') or [{}])[-1]).get('provider')
             providers = [p for p in providers if p != used] + [p for p in providers if p == used]
@@ -608,7 +683,11 @@ class AdvisorMixin:
                 f'Completed: {json.dumps(claim.get("completed") or [])[:3000]}\n'
                 + (f'Trusted delivery (wrapper evidence): {verified}\n' if verified else '')
                 + f'Pending: {json.dumps(pending)[:3000]}')
-        brief = (old['brief'].split('\n\n--- HQ recovery attempt ---\n', 1)[0] + '\n\n--- HQ recovery attempt ---\n' + note)
+        original = old['brief'].split('\n\n--- HQ recovery attempt ---\n', 1)[0]
+        tail = '\n\n--- HQ recovery attempt ---\n' + note
+        brief = original + tail
+        if len(brief.encode()) > 32000:
+            return None, 'current scope and recovery evidence exceed the coordinator’s brief limit'
         body = {'request_key': f'{old["request_key"]}-a{case["aid"]}', 'task_id': int(old['task_id']),
                 'brief': brief.encode()[:32000].decode(errors='ignore'), 'providers': providers,
                 'requirements': requirements, 'access': old['access'], 'timeout_seconds': int(old['timeout_seconds']),

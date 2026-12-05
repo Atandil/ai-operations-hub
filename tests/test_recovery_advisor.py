@@ -41,17 +41,19 @@ class AdvisorFixture(unittest.TestCase):
         self.adapter.review = Mock()
         self.created, self.stories = [], []
         self.key = 'asana:t:ready:s1'
+        self.reqs = ['repo:x']
+        self.workers = [{'worker_key': 'worker-1', 'capabilities': ['repo:x', 'deploy:worker-1']},
+                        {'worker_key': 'mac', 'capabilities': ['repo:x', 'api:github']}]
 
         def call(method, path, body=None):
             if method == 'POST':
                 self.created.append(body)
                 return 201, {'assignment_id': 100 + len(self.created)}
             if path == '/v1/workers':
-                return 200, {'workers': [{'worker_key': 'worker-1', 'capabilities': ['repo:x']},
-                                         {'worker_key': 'mac', 'capabilities': ['repo:x', 'api:github']}]}
+                return 200, {'workers': self.workers}
             last = self.created[-1] if self.created else {'request_key': self.key, 'brief': 'Original scope'}
             return 200, {'assignment': {'request_key': last['request_key'], 'task_id': 5, 'brief': last['brief'],
-                                        'providers': ['codex', 'claude'], 'requirements': ['repo:x'],
+                                        'providers': ['codex', 'claude'], 'requirements': self.reqs,
                                         'access': 'workspace-write', 'timeout_seconds': 3600},
                          'attempts': [{'worker': 'worker-1', 'provider': 'codex', 'exit_code': 0, 'status': 'completed'}]}
         self.hub.call.side_effect = call
@@ -129,7 +131,7 @@ class AdvisorBoundaryTests(AdvisorFixture):
         self.stories.clear()
         self.run_attempt(1, self.report(), model=model)  # replay after a crash: same body, no second call
         self.assertEqual(model.call_count, 1)
-        self.assertEqual(self.created[-1], self.created[0])
+        self.assertEqual(self.created, [body])
         # The recovery attempt fails with a new error: a fresh consultation; identical advice is not repeated.
         self.run_attempt(101, self.report(error='other', completed=['x']), model=model)
         self.assertEqual(model.call_count, 2)
@@ -146,12 +148,60 @@ class AdvisorBoundaryTests(AdvisorFixture):
         self.run_attempt(101, 'ok\nHQ-Outcome: {"status":"success"}')
         self.assertEqual(advisor.summary(advisor.Journal(self.journal))['owner_free_done'], 1)
 
-    def test_different_route_uses_existing_requirements_machinery(self):
+    def test_validated_capability_or_placement_reaches_a_different_worker(self):
+        for action, hint, route_id, expected in (
+            ('reroute_other_worker', 'deploy:worker-1', None, ['deploy:worker-1', 'worker:mac']),
+            ('routine_repair', 'ssh:coordinator:root', None, ['ssh:coordinator:root', 'worker:mac']),
+            ('routine_repair', None, 'mac', ['worker:mac']),
+        ):
+            with self.subTest(action=action, hint=hint):
+                self.setUp()
+                # Both advertise coordinator SSH. Only a placement constraint excludes the original worker.
+                self.workers[0]['capabilities'] = ['repo:x', 'ssh:coordinator:root']
+                self.workers[1]['capabilities'] += ['ssh:coordinator:root', 'deploy:worker-1']
+                item = advice(next_action=action, capability_needed=hint, route_id=route_id, confidence=0.1,
+                              action_detail='Continue directly on the other registered worker.')
+                self.run_attempt(1, self.report(owner_action='Restore access'), model=Mock(return_value=reply(item)))
+                self.assertEqual(self.created[-1]['requirements'], ['repo:x', *expected])
+                self.asana.move.assert_not_called()
+                self.assertNotIn('Your action:', self.extra())
+
+    def test_rejected_route_uses_one_correction_or_stops_with_precise_status(self):
+        bad = advice(blocker_kind='capability_or_routing_gap', next_action='reroute_other_worker',
+                     capability_needed='unseen:unregistered', action_detail='Continue on a different eligible worker.')
+        owner = dict(next_action='owner_action', blocker_kind='owner_decision', owner_free_path=False, owner_needed=True,
+                     exact_owner_prerequisite='Approve a customer-facing change.')
+        cases = (
+            (dict(capability_needed=None, route_id='mac'), False, 2, None),
+            (dict(capability_needed='nonexistent:route'), False, 2, 'f'),
+            (owner, False, 2, 'v'),
+            ({}, True, 1, 'f'),
+        )
+        for corrected, pinned, calls, section in cases:
+            with self.subTest(corrected=corrected, pinned=pinned):
+                self.setUp()
+                if pinned:
+                    self.reqs += ['worker:worker-1']
+                model = Mock(side_effect=[reply(bad), reply({**bad, **corrected})])
+                for _ in range(2):
+                    self.run_attempt(1, self.report(), model=model)
+                self.assertEqual(model.call_count, calls)
+                if calls == 2:
+                    self.assertIn('VALIDATOR REJECTION: route rejected:', model.call_args.args[3])
+                    self.assertIn('"route_id": "mac"', model.call_args.args[3])
+                if section:
+                    self.assertEqual(self.created, [])
+                    self.asana.move.assert_called_once_with('t', section)
+                else:
+                    self.assertEqual(len(self.created), 1)
+                    self.assertEqual(self.created[0]['request_key'], self.key + '-a1')
+                    self.assertEqual(self.created[-1]['requirements'], ['repo:x', 'worker:mac'])
+
+    def test_unknown_effects_keep_the_same_route_for_any_label(self):
         item = advice(blocker_kind='capability_or_routing_gap', next_action='reroute_other_worker',
-                      capability_needed='api:github', action_detail='Run the CI readback on the host with api:github.')
-        self.run_attempt(1, self.report(), model=Mock(return_value=reply(item)))
-        self.assertIn('api:github', self.created[-1]['requirements'])
-        self.assertNotIn('not_before', self.created[-1])
+                      capability_needed='deploy:worker-1', action_detail='Continue on the worker that holds the capability.')
+        self.run_attempt(1, self.report(effects='unknown'), model=Mock(return_value=reply(item)))
+        self.assertEqual([c['requirements'] for c in self.created], [['repo:x']] * len(self.created))
 
     def test_model_owner_flags_do_not_override_a_concrete_authorised_route(self):
         """A641: owner_needed/owner_free_path=false and an owner_action label cannot hide a capability the code can route."""
@@ -370,10 +420,6 @@ class AdvisorBoundaryTests(AdvisorFixture):
         later = (advisor.dt.datetime.now(advisor.dt.timezone.utc) + advisor.dt.timedelta(hours=5)).strftime('%Y-%m-%dT%H:%M:%SZ')
         self.assertAlmostEqual(self.adapter.evidenced_delay(f'quota resets at {later}'), 5 * 3600, delta=5)
         self.assertEqual(self.adapter.evidenced_delay('retry-after 99999999'), 7 * 86400)
-
-    def test_low_model_confidence_alone_does_not_block_evidenced_advice(self):
-        self.run_attempt(1, self.report(), model=Mock(return_value=reply(advice(confidence=0.1))))
-        self.assertEqual(self.created[-1]['request_key'], self.key + '-a1')
 
     def test_strict_provider_is_not_overridden(self):
         item = advice(blocker_kind='routine_repair', next_action='switch_provider', action_detail='Use claude.')

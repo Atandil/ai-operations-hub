@@ -606,7 +606,7 @@ class DirectDoneTests(unittest.TestCase):
             self.assertEqual(asana.complete.called, completed)
 
 
-class ContinuationTests(unittest.TestCase):
+class ContinuationFixture(unittest.TestCase):
     """exit 0 + incomplete continues once per distinct error; everything else stays in Review."""
     def setUp(self):
         self.asana, self.hub = Mock(), Mock()
@@ -644,6 +644,8 @@ class ContinuationTests(unittest.TestCase):
         return 'Partial.\nHQ-Outcome: ' + json.dumps({'status': 'incomplete', 'error': error, 'completed': completed,
                                                        'pending': ['rest'], 'effects': effects})
 
+
+class ContinuationTests(ContinuationFixture):
     def test_one_continuation_per_ready_move(self):
         self.assertTrue(self.run_attempt(1, self.incomplete('Pytest import error', ['step 1'])))
         self.asana.move.assert_not_called()  # stays Running for the continuation
@@ -670,8 +672,8 @@ class ContinuationTests(unittest.TestCase):
         self.assertFalse(self.run_attempt(1, report))
         self.asana.move.assert_called_once_with('t', 'f')
         extra = self.adapter.review.call_args.args[4]
-        self.assertEqual(extra[0], 'Your action: Create the Pixel ID in Ads Manager')
-        self.assertIn('owner action needed', extra[1])
+        self.assertIn('Create the Pixel ID in Ads Manager', extra[0])
+        self.assertNotIn('Your action:', extra[0])
 
     def test_owner_amendment_reconciles_blocker_in_bounded_continuation(self):
         self.asana.task.return_value = {'notes': 'Public delivery is authorised.'}
@@ -733,7 +735,7 @@ class ContinuationTests(unittest.TestCase):
         self.assertTrue(self.run_attempt(7, self.incomplete('flaky', ['s'])))
 
 
-class ContinuationRoutingTests(ContinuationTests):
+class ContinuationRoutingTests(ContinuationFixture):
     """Needs routing, concrete owner action and trusted delivery in the single continuation."""
     WORKERS = [{'worker_key': 'worker-1', 'capabilities': ['sudo:worker-1:root', 'repo:x']},
                {'worker_key': 'mac', 'capabilities': ['ssh:host-b:alex', 'repo:x']}]
@@ -770,7 +772,7 @@ class ContinuationRoutingTests(ContinuationTests):
     def test_scoped_sudo_never_satisfies_full(self):
         self.workers[0]['capabilities'] = ['sudo:worker-1:root:deploy']
         self.assertFalse(self.run_attempt(1, self.report(needs=['sudo:worker-1:root'])))
-        self.assertIn('Restore sudo:worker-1:root', self.adapter.review.call_args.args[4][0])
+        self.assertIn('sudo:worker-1:root', self.adapter.review.call_args.args[4][0])
 
     def test_unpinned_routing_and_incompatible_pin(self):
         self.reqs = []
@@ -779,12 +781,12 @@ class ContinuationRoutingTests(ContinuationTests):
         self.reqs = ['worker:worker-1']
         self.assertFalse(self.run_attempt(2, self.report(needs=['ssh:host-b:alex'])))
         extra = self.adapter.review.call_args.args[4]
-        self.assertEqual(extra[0], 'Your action: Change HQ-Worker worker-1 to mac (or drop the pin), then move the task to Ready.')
+        self.assertIn('the pin worker:worker-1 prevents the remaining work', extra[0])
         self.asana.move.assert_called_once_with('t', 'f')
 
-    def test_disjoint_workers_give_one_owner_action(self):
+    def test_disjoint_workers_report_no_feasible_route(self):
         self.assertFalse(self.run_attempt(1, self.report(needs=['sudo:worker-1:root', 'ssh:host-b:alex'])))
-        self.assertIn('Your action: Restore ', self.adapter.review.call_args.args[4][0])
+        self.assertIn('no registered worker offers all of', self.adapter.review.call_args.args[4][0])
         self.assertEqual(self.created, [])
 
     def test_unavailable_worker_is_temporary(self):
@@ -795,10 +797,10 @@ class ContinuationRoutingTests(ContinuationTests):
         self.assertTrue(self.run_attempt(2, self.report(needs=['sudo:worker-1:root'])))
 
     def test_invalid_needs_stop_not_retry_unchanged(self):
-        for needs in (['Sudo:WORKER-1:root'], ['asana'], 'repo:x, git-worktree', 'need ssh access', '', '  ', {'a': 1}, [['repo:x']], [5], ['made-up'], ['repo:a'] * 9):
+        for needs in ('repo:x, git-worktree', 'need ssh access', '', '  ', {'a': 1}, [['repo:x']], [5], ['made-up'], ['repo:a'] * 9):
             with self.subTest(needs=needs):
                 self.assertFalse(self.run_attempt(1, self.report(needs=needs)))
-                self.assertIn('malformed needs', self.adapter.review.call_args.args[4][-1])
+                self.assertIn('malformed or unregistered needs', self.adapter.review.call_args.args[4][-1])
                 self.assertEqual(self.created, [])
 
     def test_string_and_list_needs_route_to_ssh_worker(self):
@@ -852,11 +854,6 @@ class ContinuationRoutingTests(ContinuationTests):
         self.assertFalse(self.run_attempt(1, self.report(completed=[], needs=['sudo:worker-1:root'])))
         self.assertEqual(self.created, [])
 
-    def test_no_eligible_worker_gives_owner_action(self):
-        self.reqs = []
-        self.assertFalse(self.run_attempt(1, self.report(needs=['ssh:host-c:alex'])))
-        self.assertIn('Your action: Restore ssh:host-c:alex on worker worker-1', self.adapter.review.call_args.args[4][0])
-
     def test_stops_preserved_with_needs(self):
         self.assertFalse(self.run_attempt(2, self.report(completed=[])))  # no progress and no routing gap: still stops
         self.assertFalse(self.run_attempt(3, self.report(needs=['repo:x'], owner_action='Do it')))
@@ -884,11 +881,6 @@ class ContinuationRoutingTests(ContinuationTests):
                                                          'integration.json': (None, json.dumps(merged).encode())})
         self.adapter.sync('t', 'running', self.stories, {'id': 1, 'state': 'completed'})
         self.assertIn('Pending: ["Merge to main", "Deploy hub-worker", "Verify hub-worker"]', self.created[-1]['brief'])
-
-
-# Inherited tests already run in their own module; this class only adds its own.
-for _name in [n for n in dir(ContinuationTests) if n.startswith('test_')]:
-    setattr(ContinuationRoutingTests, _name, None)
 
 
 class RetryAuthorizationTests(unittest.TestCase):
