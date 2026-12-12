@@ -2,6 +2,31 @@
 
 Dates are the publication date (UTC). The public edition is a portable subset of the creator's private installation; each entry lists only what was ported, tested here and is safe to publish. Client integrations, private hosts, credentials, internal records and operational notification code are never included.
 
+## 2026-12-12
+
+Ports the recovery, quota and handover improvements that have stabilised in the original installation since 2026-12-05.
+
+### Changes and benefits
+
+- **Quota and limit handling.** Provider-limit detection now matches real provider error signatures in the tail of the output only, so a bare "429" or the word "quota" in ordinary code, documentation or a report no longer blocks a provider. When a provider states a reset ("try again in 3 hours"), that time is recorded and used instead of the default cooldown (capped at seven days).
+- **Handover and resume.** A continuation brief now carries a `Handover` line naming the predecessor's verified branch. The worker restores that branch itself (it must be an attempt branch and its fetched tip must equal the stated commit) and merges it onto the current main; a conflict is aborted and the attempt starts from main. If a run is killed abruptly, the worker preserves the workspace edits on the attempt branch (never main) and uploads a `delivery.json` so the reconciliation successor starts from them.
+- **Context-limit exhaustion.** A run that dies because the model's context or output limit was reached is treated as an incomplete run with known effects, so a fresh session continues from the preserved branch rather than the task failing.
+- **Atomic reconciliation.** A non-mutating reconciliation attempt may close an `unknown` predecessor in the same transaction (`reconcile_previous` on `POST /v1/assignments`), fencing out the old token so there is never a second live writer. A reconciliation cut short by a provider limit is retried after the cooldown, at most three times per lineage.
+- **Latest owner scope at completion.** Deployment obligations are re-read from the current task description. A completed run is not closed when the current scope requires a deployment the trusted receipts do not show, and a no-change run that failed only because of a deployment the owner has since removed is accepted. Amendment blocks in a brief no longer resurrect delivery directives that the replacement description removed.
+- **Deploy routing.** `HQ-Deploy: NAME` routes the task to a worker that registered the `deploy:NAME` hook from the start, when one exists.
+- **Safer convergence check.** A missing or unreadable `DEPLOYED_SHA` marker can no longer count as converged. Agent child processes no longer inherit the Hub's `GIT_SSH_COMMAND` for project repositories.
+
+### Compatibility
+
+- Additive API field (`reconcile_previous`, optional); no database migration. Upgrade coordinator and adapter together; workers can follow.
+- Behaviour change: a lost-worker attempt now gets one reconciliation attempt before ending Failed, and quota detection is stricter (fewer false positives).
+
+### Limitations
+
+- Verified offline with the public test suite (12 modules, including the coordinator protocol tests and an end-to-end quota, resume and Done scenario against a disposable ledger) and a fresh-clone run of the privacy gate; provider and Asana paths use fixtures, not live services.
+- **Not ported:** the Human Task Manager (a Telegram module with its own SQLite store, people/project config and reminders), Telegram commands and notifications, Telegram-based task creation and its stop command, the `OWNER` title convention, Asana read-cache expiry for long-lived bots, a forced-command SSH probe table, SSH alias exclusion, the model choice for the Advisor's free fallback, and all client, project-specific and deployment-hook integrations. They depend on private services, data or configuration.
+- No other recent private change was judged generally useful.
+
 ## 2026-12-05
 
 Simplifies the delivery gate and makes Recovery Advisor worker placement validated and enforced.

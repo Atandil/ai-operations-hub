@@ -9,6 +9,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from aihub import worker_client as wc
 
@@ -50,6 +51,17 @@ class GitDelivery(unittest.TestCase):
         artifacts = wd.finish_workspace(workdir, info, self.assignment, 3, True)
         return workdir, artifacts
 
+    def test_project_git_does_not_inherit_hub_ssh_override(self):
+        with patch.dict(os.environ, {'GIT_SSH_COMMAND': 'false'}):
+            # A false SSH command would make an SSH operation fail; inspect the exact subprocess environment.
+            with patch('aihub.worker_client.subprocess.run') as run:
+                run.return_value.returncode = 0
+                run.return_value.stdout = ''
+                self.worker._git('ls-remote', 'example', hub_key=False)
+                self.assertNotIn('GIT_SSH_COMMAND', run.call_args.kwargs['env'])
+                self.worker._git('ls-remote', 'origin')
+                self.assertEqual(run.call_args.kwargs['env']['GIT_SSH_COMMAND'], 'false')
+
     def test_prestart_quota_is_recognised_only_for_an_untouched_workspace(self):
         workdir, info = self.worker.prepare_workspace(self.assignment, 3)
         self.assertTrue(self.worker._untouched(workdir, info))
@@ -74,12 +86,14 @@ class GitDelivery(unittest.TestCase):
             brief='HQ-Access: live-change\nHQ-Live-Change: harden | client server | nginx | today | rollback\n'
                   'HQ-Approval: owner\nHQ-Review: backup requires owner judgment')
         def run(args, cwd, env, timeout, on_start=None):
+            self.assertNotIn('GIT_SSH_COMMAND', env)
             Path(args[args.index('-o') + 1]).write_text('nginx changed; nginx -t passed; HTTP 404 verified.\n'
                                                        'HQ-Review: backup requires owner judgment')
             return 0, 'checked', 'checked', False
         self.worker.run = run
-        result = self.worker.execute(dict(assignment=self.assignment, provider='codex',
-                                         attempt_id=3, fencing_token='fixture'))
+        with patch.dict(os.environ, {'GIT_SSH_COMMAND': 'false'}):
+            result = self.worker.execute(dict(assignment=self.assignment, provider='codex',
+                                             attempt_id=3, fencing_token='fixture'))
         self.assertEqual(result['body']['outcome'], 'completed')
         self.assertNotIn('incomplete-work.json', [a['name'] for a in result['artifacts']])
         report = next(a for a in result['artifacts'] if a['name'] == 'report.md')
@@ -486,7 +500,10 @@ class GitDelivery(unittest.TestCase):
         status, error, extra = self.deliver(workdir, artifacts)
         self.assertEqual(status, 'failed')
         record = self.record(extra)
-        self.assertIn('Permission to repo denied', record['integration_error'])
+        # integration_error keeps only the last 300 characters of git's stderr, so a long temp path can cut the hook's own
+        # line; the refusal itself is always in the tail.
+        self.assertIn('[remote rejected]', record['integration_error'])
+        self.assertIn('pre-receive hook declined', record['integration_error'])
         self.assertNotIn('kept moving', record['integration_error'])
         self.assertEqual(count.read_text().split(), ['x'])  # one push, no blind retries
 

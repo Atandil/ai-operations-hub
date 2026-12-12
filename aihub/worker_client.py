@@ -26,7 +26,11 @@ import uuid
 
 from . import dispatch, registry, version
 
-QUOTA_PATTERN = re.compile(r'rate.?limit|usage limit|quota|too many requests|\b429\b', re.IGNORECASE)
+# Provider error signatures only: a bare "429" or "quota" in ordinary output (code, docs, a report) is not a limit.
+QUOTA_PATTERN = re.compile(r"usage limit|hit your limit|rate.?limit(?:ed| (?:reached|exceeded|hit))|(?:exceeded|out of|exhausted)[^\n]{0,30}quota"
+                           r"|quota[^\n]{0,20}(?:exceeded|exhausted|reached)|too many requests|(?:http|status|error|code)[^\n]{0,12}\b429\b|\b429\b[^\n]{0,12}too many", re.IGNORECASE)
+QUOTA_TAIL = 4000  # a limit stops the run, so the signature is at the end of the output
+RESET_IN = re.compile(r'(?:try again|retry|resets?)[^\n]{0,20}?\bin (\d+)\s*(second|minute|hour|day)', re.IGNORECASE)
 ARTIFACT_LIMIT = 4 * 1024 * 1024
 QUOTA_MEMORY_SECONDS = 3600
 QUOTA_PRESTART_SECONDS = 60  # a quota error this soon with a clean workspace means no work started
@@ -226,9 +230,32 @@ class Worker(DeliveryMixin):
         """A live-lease marker at startup means this process died mid-run. Never rerun it."""
         marker = self.state / 'current.json'
         if marker.exists():
+            self.salvage(marker)
             os.replace(marker, self.state / 'interrupted' / f'{uuid.uuid4().hex}.json')
             return True
         return False
+
+    def salvage(self, marker):
+        """Best effort after an abrupt kill: keep the dead run's workspace edits on its attempt branch and give the coordinator a
+        delivery.json so the reconciliation successor starts from them. Task branch only (never main), never raises."""
+        try:
+            entry = json.loads(marker.read_text())
+            path, branch, base = Path(entry['workspace']), entry['branch'], entry['base_commit']
+            delivery = {'branch': branch, 'base_commit': base, 'salvaged_after_interruption': True, 'pushed': False}
+            self._git('add', '-A', cwd=path)
+            if self._git('diff', '--cached', '--name-only', cwd=path).strip():
+                self._git('-c', 'user.name=HQ worker', '-c', 'user.email=hq-worker@localhost', 'commit', '--quiet',
+                          '-m', f"HQ attempt {entry['attempt_id']} interrupted: partial agent changes (unreviewed)", cwd=path)
+            delivery['head_commit'] = self._git('rev-parse', 'HEAD', cwd=path)
+            if delivery['head_commit'] != base and self.push:
+                self._git('push', '--quiet', 'origin', f'HEAD:refs/heads/{branch}', cwd=path)
+                tip = self._git('ls-remote', 'origin', f'refs/heads/{branch}', cwd=path).split()
+                delivery['pushed'] = delivery['remote_verified'] = bool(tip) and tip[0] == delivery['head_commit']
+            delivery['changed_files'] = [f for f in self._git('diff', '--name-only', base, delivery['head_commit'], cwd=path).splitlines() if f]
+            artifact = self._artifact('delivery.json', json.dumps(delivery, indent=2), 'application/json')
+            self.api.post(f"/v1/worker/attempts/{entry['attempt_id']}/artifacts", {'fencing_token': entry['fencing_token'], **artifact})
+        except (OSError, ValueError, KeyError, TransportError, subprocess.SubprocessError):
+            pass
 
     def flush(self):
         """Deliver spooled completions; identical replays are safe (submission_key)."""
@@ -332,14 +359,27 @@ class Worker(DeliveryMixin):
         except (OSError, subprocess.SubprocessError):
             return False
 
-    def _quota_hit(self, provider, body):
+    def _quota_hit(self, provider, body, output=''):
         observed = iso(utcnow())
         quota = self._load('quota.json') or {}
         quota[provider] = {'observed_at': observed}
+        if (reset := self._reset_at(output)):
+            quota[provider]['reset_at'] = reset
         _write_private(self.state / 'quota.json', quota)
         body.update(outcome='quota_exhausted',
                     provider_state={'provider': provider, 'state': 'rate_limited', 'evidence': 'observed',
-                                    'source': 'provider error during run', 'observed_at': observed})
+                                    'source': 'provider error during run', 'observed_at': observed,
+                                    **({'reset_at': quota[provider]['reset_at']} if 'reset_at' in quota[provider] else {})})
+
+    @staticmethod
+    def _reset_at(output):
+        """Provider-stated reset ("try again in 3 hours") as an ISO time, else None (the default cooldown applies)."""
+        found = RESET_IN.findall((output or '')[-QUOTA_TAIL:])
+        if not found:
+            return None
+        count, unit = found[-1]
+        seconds = int(count) * {'second': 1, 'minute': 60, 'hour': 3600, 'day': 86400}[unit.lower()]
+        return iso(utcnow() + datetime.timedelta(seconds=min(seconds, 7 * 86400)))
 
     def execute(self, claim):
         """Heartbeat covers the agent AND the delivery phase (push, integrate, deploy); it stops only here."""
@@ -396,7 +436,8 @@ class Worker(DeliveryMixin):
                 dispatch.command(provider, prompt, workdir, last, shell=self.agent_shell,
                                  web=self.web and dispatch.brief_web(assignment['brief']),
                                  extra_dirs=[self.workdir] if self.agent_shell else ()),
-                workdir, {**dispatch.child_env(), 'HQ_WORKER_URL': self.api.base_url, 'HQ_WORKER_TOKEN': self.api.token,
+                workdir, {**{k: v for k, v in dispatch.child_env().items() if k != 'GIT_SSH_COMMAND'},
+                          'HQ_WORKER_URL': self.api.base_url, 'HQ_WORKER_TOKEN': self.api.token,
                           **({'GH_TOKEN': gh} if (gh := self.github_token()) else {}),
                           **({'OPENROUTER_API_KEY': ork} if (ork := self.openrouter_key()) else {})},
                 assignment['timeout_seconds'],
@@ -453,8 +494,8 @@ class Worker(DeliveryMixin):
             body['error'] = clip(error, 1000, tail=True)
         if flags['cancelled']:
             body.update(outcome='cancelled')
-        elif status == 'failed' and not timed_out and exit_code != 0 and QUOTA_PATTERN.search(output or ''):
-            self._quota_hit(provider, body)
+        elif status == 'failed' and not timed_out and exit_code != 0 and QUOTA_PATTERN.search((output or '')[-QUOTA_TAIL:]):
+            self._quota_hit(provider, body, output)
             if git and agent_end - started < QUOTA_PRESTART_SECONDS and self._untouched(workdir, git):
                 # Quota at startup with an untouched workspace: nothing ran, so the authorisation is not spent and
                 # the coordinator defers or switches provider instead of reconciling unknown effects.
@@ -505,7 +546,10 @@ class Worker(DeliveryMixin):
     # --- git workspace for development tasks ---------------------------------------
     def _git(self, *args, cwd=None, timeout=120, hub_key=True):
         env = dict(os.environ)
-        if self.git_ssh_key and hub_key:
+        if not hub_key:
+            # Project repositories select their own SSH identities; never inherit the Hub key.
+            env.pop('GIT_SSH_COMMAND', None)
+        elif self.git_ssh_key:
             env.setdefault('GIT_SSH_COMMAND', f'ssh -i {self.git_ssh_key} -o IdentitiesOnly=yes -o BatchMode=yes')
         done = subprocess.run(['git', *args], cwd=cwd or self.repo, env=env, capture_output=True,
                               text=True, timeout=timeout, stdin=subprocess.DEVNULL)
@@ -528,7 +572,35 @@ class Worker(DeliveryMixin):
         path = self.workdir / f'attempt-{attempt}'
         self._git('fetch', '--quiet', 'origin', 'main')
         self._git('worktree', 'add', '--quiet', '-b', branch, str(path), 'origin/main')
-        return path, {'branch': branch, 'base_commit': self._git('rev-parse', 'HEAD', cwd=path)}
+        base = self._git('rev-parse', 'HEAD', cwd=path)
+        self._restore_predecessor(assignment['brief'], path)
+        return path, {'branch': branch, 'base_commit': base}
+
+    def _restore_predecessor(self, brief, path):
+        """Bring a verified predecessor branch into the fresh worktree (works on any worker that can reach origin).
+
+        The `HQ-Resume` marker is only a pointer: the branch must be an attempt branch and its fetched tip must equal the
+        stated commit. The work is merged onto the current main; a conflict is aborted and the attempt starts from main
+        (the handover text still names the branch). Never raises.
+        """
+        found = re.findall(r'HQ-Resume: (\{[^\n]*\})', brief)
+        try:
+            resume = json.loads(found[-1]) if found else None
+            branch, commit = resume['branch'], resume['commit']
+            if not (re.fullmatch(r'hq/a\d+-t\d+-attempt-\d+', branch) and re.fullmatch(r'[0-9a-f]{40}', commit)):
+                return False
+            self._git('fetch', '--quiet', 'origin', f'refs/heads/{branch}', cwd=path)
+            if self._git('rev-parse', 'FETCH_HEAD', cwd=path) != commit:
+                return False
+            try:
+                self._git('-c', 'user.name=HQ worker', '-c', 'user.email=hq-worker@localhost', 'merge', '--quiet', '--no-edit',
+                          '-m', f'Restore verified predecessor work {commit[:12]}', commit, cwd=path)
+            except subprocess.CalledProcessError:
+                self._git('merge', '--abort', cwd=path)
+                return False
+            return True
+        except (KeyError, ValueError, TypeError, subprocess.SubprocessError, OSError):
+            return False
 
     @staticmethod
     def _artifact(name, text, media):

@@ -6,6 +6,8 @@ import re
 
 from .directives import directive_lines
 
+NO_INTEGRATION_ERROR = 'Requested deployment requires a verified Hub integration.'
+
 
 def parse_outcome(report):
     """Return the last JSON object in an HQ-Outcome line and any explicit HQ-Review hold."""
@@ -32,8 +34,18 @@ def requested_delivery(brief, report=None):
     The agent may request the same stages for its authorised scope with one final-message line
     `HQ-Delivery: {"integrate": "main", "deploy": ["<name>"]}`; the sandboxed agent never runs them itself.
     """
+    # Amendment blocks retain the historical brief as evidence.  A replacement
+    # description supersedes its delivery directives, including removed ones.
+    # Comment-only amendments do not replace the last description.
+    description_header = ('The owner changed the task description; this is now the current scope and supersedes the '
+                          'description above (narrowed or removed requirements and stops apply):\n')
+    scope = brief
+    for block in brief.split('\n\n--- HQ owner amendment ---\n')[1:]:
+        if description_header in block:
+            scope = block.split(description_header, 1)[1]
+            scope = re.split(r'\n(?:Owner comment \d{4}-\d\d-\d\d |Amendments considered up to |\n--- HQ automatic continuation ---)', scope, 1)[0]
     values = {}
-    for line in directive_lines(brief):
+    for line in directive_lines(scope):
         key, _, value = line.partition(':')
         if key in ('HQ-Integrate', 'HQ-Deploy'):
             values.setdefault(key, value.strip())

@@ -4,12 +4,13 @@ import re
 from pathlib import Path
 
 from .. import registry
-from ..worker_outcome import BARE_DELIVERY, parse_outcome
+from ..worker_outcome import BARE_DELIVERY, NO_INTEGRATION_ERROR, parse_delivery, parse_outcome, requested_delivery
 from .common import AdapterError, INTEGRATION_REQUIREMENTS
 
 
 SUCCESS = ('success', 'done')
 CONTINUE_EFFECTS = ('none', 'known')
+CONTEXT_LIMIT = re.compile(r'context (?:window|length)|maximum context|prompt is too long|max(?:imum)?[ _]output[ _]tokens|output token limit', re.I)
 REVISION = r'(?:\s+(?:at\s+)?(?P<sha>[0-9a-f]{7,40}))?'
 MAIN_STEP = re.compile(r'(?:wrapper\s+)?(?:merge|integrat(?:e|es|ion))\s+(?:into|to)\s+(?:private\s+)?main' + REVISION, re.I)
 DEPLOY_STEP = re.compile(r'deploy(?:s)?\s+(?:to\s+)?(?P<target>[\w-]+)' + REVISION, re.I)
@@ -28,9 +29,15 @@ def _full_sha(value):
 class CompletionMixin:
     def claimed_outcome(self, aid):
         """The report's last `HQ-Outcome` object ({} when absent or invalid) and whether it raised `HQ-Review`."""
-        _, contents = self.attempt_artifacts(aid)
+        attempt, contents = self.attempt_artifacts(aid)
         report = contents.get('report.md', (None, b''))[1].decode(errors='replace')
         claim, review = parse_outcome(report)
+        if not claim and not review and CONTEXT_LIMIT.search(str(attempt.get('error_summary') or '')[-600:]):
+            # The exhausted model cannot write HQ-Outcome; the wrapper-preserved branch is the handover (not a provider
+            # quota: another session with fresh context continues the same scope).
+            claim = {'status': 'incomplete', 'error': 'context-or-output-limit', 'effects': 'known', 'synthetic': True,
+                     'completed': ['partial work preserved by the wrapper (see Handover)'],
+                     'pending': ['continue the original scope from the handover']}
         if claim.get('status') == 'incomplete' and not review and self.verification_only(claim, contents):
             claim = dict(claim, status='success')
         return claim, review
@@ -61,7 +68,10 @@ class CompletionMixin:
                                               for d in merged.get('deployments') or []):
                 return False
             path = Path(self.config.get('deployed_sha_file') or DEPLOYED_SHA_FILE)
-            return path.read_text().strip() != main if path.exists() else False
+            try:
+                return path.read_text().strip() != main
+            except OSError:
+                return True  # A missing or unreadable marker cannot prove convergence.
         except (KeyError, ValueError, TypeError, AttributeError, OSError):
             return False
 
@@ -206,8 +216,9 @@ class CompletionMixin:
         if unknown:
             guidance = ('The effects of that run are UNKNOWN: first establish the actual state with non-mutating readbacks (Git, '
                         'target, API, trusted receipts) and never replay a commit, deployment, send or external/client write. If '
-                        'delivery is verified, report success with that evidence; if partial or absent, do only the remaining '
-                        'work; if it stays unresolved, end incomplete with the exact evidence. Completed items below are '
+                        'delivery is verified, report success with that evidence. Resume writes only for items the readback '
+                        'proves absent; never repeat or guess an item whose effect cannot be read back (a send, CRM or client '
+                        'write): end incomplete with effects unknown and the exact evidence. Completed items below are '
                         'unverified claims. ')
         else:
             guidance = ('Treat Completed as verified: do not re-audit or re-diagnose it; execute the first Pending step now. '
@@ -217,6 +228,7 @@ class CompletionMixin:
         note = (f'Continuation of assignment {aid} after an incomplete run; same authorized scope. '
                 f'Underlying error: {error}. {guidance}'
                 'Do not repeat a continuation for the same underlying error.\n'
+                f'Handover: {self.handover(aid)}\n'
                 f'Completed: {json.dumps(claim.get("completed") or [])[:4000]}\n'
                 + (f'Trusted delivery (wrapper evidence, not the agent claim): {verified}\n' if verified else '')
                 + f'Pending: {json.dumps(pending)[:4000]}')
@@ -238,6 +250,8 @@ class CompletionMixin:
         body = {'request_key': f'{old["request_key"]}-c{aid}', 'task_id': int(old['task_id']), 'brief': brief,
                 'providers': amended_route['providers'] if delta and delta['directives_changed'] else old['providers'], 'requirements': route['requirements'],
                 'access': amended_route['access'] if delta and delta['directives_changed'] else old['access'], 'timeout_seconds': int(old['timeout_seconds']), 'previous_assignment_id': int(aid)}
+        if old.get('state') == 'unknown':
+            body['reconcile_previous'] = True  # this attempt is the non-mutating reconciliation (the coordinator fences the old token)
         self.actions.append({'action': 'continue', 'request_key': body['request_key'], 'error': error})
         if self.dry_run:
             return None
@@ -245,6 +259,25 @@ class CompletionMixin:
         if status not in (200, 201) and reply.get('error') != 'request_key_conflict':  # conflict: already created
             return f'Coordinator refused the continuation ({reply.get("error", status)})'
         return None
+
+    def handover(self, aid):
+        """Where the predecessor's verified partial work lives (its delivery.json), so a fresh session resumes from it."""
+        _, contents = self.attempt_artifacts(aid)
+        try:
+            d = json.loads(contents['delivery.json'][1])
+        except (KeyError, ValueError):
+            return 'no delivery record; no pushed work is known. Start from the latest main and inspect the repository.'
+        files = ', '.join(str(f) for f in (d.get('changed_files') or [])[:30])
+        if d.get('committed') or d.get('head_commit') != d.get('base_commit'):
+            where = (f'branch {d.get("branch")} at {d.get("head_commit")} ' + ('(pushed and verified)' if d.get('remote_verified') else '(not verified on origin)'))
+            marker = ''
+            if d.get('remote_verified') and re.fullmatch(r'[0-9a-f]{40}', str(d.get('head_commit'))):
+                # Machine-readable: the worker restores and verifies this branch/commit itself (aihub/worker_client.py).
+                marker = f' HQ-Resume: {json.dumps({"branch": d.get("branch"), "commit": d.get("head_commit")})}'
+            return (f'partial work is on {where}; changed files: {files or "none recorded"}. The worker restores it into your '
+                    f'workspace merged with the latest main when it can verify it; check `git log` and build on it, do not '
+                    f'redo it from scratch.{marker}')
+        return 'the predecessor left no changes on its branch; start from the latest main.'
 
     def trusted_delivery(self, aid, pending):
         """(compact verified statement, pending minus items the wrapper's evidence verifiably covers)."""
@@ -378,6 +411,56 @@ class CompletionMixin:
         except (ValueError, TypeError, KeyError, AttributeError) as error:
             return f'Delivery evidence is malformed ({error.__class__.__name__}: {str(error)[:120]}).'
         return None
+
+    def current_scope_deploy(self, task):
+        """Deploy targets named by the latest owner description (fresh read), or None for a scheduler snapshot.
+
+        The assignment brief is an immutable record; the current description is the authority. An unreadable scope
+        raises, so nothing closes or fails on a guess.
+        """
+        info = self.asana.task(task, fresh=True)
+        notes = info.get('notes') if isinstance(info, dict) else None
+        if not isinstance(notes, str):
+            raise AdapterError('Current task scope unavailable')
+        if '[hub-scheduler-action:' in notes:
+            return None
+        return requested_delivery(notes)['deploy']
+
+    def delivery_gap(self, task, aid):
+        """Current-scope deployments the trusted receipts do not show (empty when none is owed)."""
+        owed = self.current_scope_deploy(task)
+        if not owed:
+            return []
+        _, contents = self.attempt_artifacts(aid)
+        try:
+            merged = json.loads(contents['integration.json'][1]) if 'integration.json' in contents else {}
+            shown = {d.get('name') for d in merged.get('deployments') or [] if d.get('deployed') or d.get('converging')}
+        except (ValueError, TypeError, AttributeError):
+            shown = set()
+        return [name for name in owed if name not in shown]
+
+    def superseded_deploy_failure(self, task, aid, summary):
+        """True for a failed run whose only fault is a deployment the latest owner scope no longer requires.
+
+        Needs the worker's exact no-integration error, a verified success claim, a clean no-change workspace, no
+        integration receipt and no delivery request in the report; the current description must name no deployment.
+        The agent report alone never waives a requirement: the scope is read from Asana, the effects from receipts.
+        """
+        attempt, contents = self.attempt_artifacts(aid)
+        if NO_INTEGRATION_ERROR not in f"{attempt.get('error_summary') or ''} {summary.get('state_reason') or ''}":
+            return False
+        claim, review = self.claimed_outcome(aid)
+        try:
+            delivery = json.loads(contents['delivery.json'][1]) if 'delivery.json' in contents else None
+        except ValueError:
+            return False
+        report = contents.get('report.md', (None, b''))[1].decode(errors='replace')
+        asked = parse_delivery(report) or {'deploy': [], 'push': []}
+        if (review or claim.get('status') not in SUCCESS or 'integration.json' in contents or not isinstance(delivery, dict)
+                or any(delivery.get(k) for k in ('changed_files', 'committed', 'git_error', 'push_error', 'read_only_violation'))
+                or asked['deploy'] or asked['push']):
+            return False
+        return self.current_scope_deploy(task) == []
 
     def branch_only_success(self, aid):
         """A verified success claim whose delivery is a pushed, read-back task branch with no integration requested:

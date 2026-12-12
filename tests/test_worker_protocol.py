@@ -6,6 +6,7 @@ database/migrations/006. No agent CLI, production host or paid API is touched.
 Skips when php (with pdo_pgsql) or PostgreSQL server binaries are unavailable.
 """
 import base64
+import datetime
 import glob
 import hashlib
 import json
@@ -463,6 +464,24 @@ class WorkerProtocolTests(unittest.TestCase):
         self.assertEqual(self.call('hq', 'POST', '/v1/assignments', linked)[0], 201)
         self.assertIsNotNone(self.claim('worker-1')['assignment'])
 
+    def test_reconcile_previous_closes_unknown_atomically_and_fences_the_old_attempt(self):
+        assignment, _ = self.assign(access='workspace-write')
+        old = self.claim('worker-1')
+        self.sql(f"UPDATE hub.assignments SET lease_expires_at=clock_timestamp() - interval '1 second' WHERE id={assignment}")
+        linked = {'request_key': f'test:{uuid.uuid4()}', 'task_id': self.task_id, 'brief': 'Reconcile', 'providers': ['codex'],
+                  'previous_assignment_id': int(assignment)}
+        self.assertEqual(self.call('hq', 'POST', '/v1/assignments', linked)[1]['error'], 'reconcile_required')
+        self.assertEqual(self.call('hq', 'POST', '/v1/assignments', {**linked, 'reconcile_previous': True})[0], 201)
+        self.assertEqual(self.get(assignment)['assignment']['state'], 'failed')
+        self.assertEqual(self.call('hq', 'POST', '/v1/assignments', {**linked, 'reconcile_previous': True})[1]['replayed'], True)
+        self.assertEqual(self.complete('worker-1', old)[1]['error'], 'stale_fencing_token')  # no replay or double writer
+        self.assertEqual(self.claim('worker-1')['assignment']['previous_assignment_id'], str(assignment))
+        # A still-active predecessor is never closed by the flag.
+        other, _ = self.assign()
+        self.claim('worker-2')
+        busy = {**linked, 'request_key': f'test:{uuid.uuid4()}', 'previous_assignment_id': int(other), 'reconcile_previous': True}
+        self.assertEqual(self.call('hq', 'POST', '/v1/assignments', busy)[1]['error'], 'previous_assignment_active')
+
     def test_not_before_delays_dispatch_without_new_authorization(self):
         assignment, body = self.assign(not_before=self.now(2))
         self.assertEqual(self.call('hq', 'POST', '/v1/assignments', body)[1]['replayed'], True)
@@ -615,6 +634,77 @@ class WorkerProtocolTests(unittest.TestCase):
             self.assertFalse(marker.exists())
             self.assertEqual(len(list((Path(tmp) / 'state/interrupted').glob('*.json'))), 1)
             self.assertEqual(calls, [])
+
+    def test_limit_classification_reset_and_handover_without_false_positives(self):
+        from types import SimpleNamespace
+        from aihub.asana.completion import CompletionMixin
+        from aihub.worker_client import QUOTA_PATTERN, Worker
+        for text in ('GET /x returned 429 in the fixture', 'the quota module is documented', 'rate limiting design notes'):
+            self.assertIsNone(QUOTA_PATTERN.search(text), text)
+        for text in ("You've hit your usage limit", 'Error: 429 Too Many Requests', 'quota exceeded', 'rate limit reached'):
+            self.assertTrue(QUOTA_PATTERN.search(text), text)
+        self.assertIsNotNone(Worker._reset_at('usage limit. Try again in 3 hours.'))
+        self.assertIsNone(Worker._reset_at('usage limit, try again later'))
+        delivery = {'branch': 'hq/a1-t2-attempt-3', 'base_commit': 'a' * 40, 'head_commit': 'b' * 40, 'committed': True,
+                    'remote_verified': True, 'changed_files': ['x.md']}
+        stub = lambda contents: SimpleNamespace(attempt_artifacts=lambda aid: ({}, contents))
+        text = CompletionMixin.handover(stub({'delivery.json': ({}, json.dumps(delivery).encode())}), 1)
+        self.assertIn('hq/a1-t2-attempt-3 at ' + 'b' * 40, text)
+        self.assertIn('no pushed work', CompletionMixin.handover(stub({}), 1))
+
+    def test_abrupt_kill_preserves_partial_git_work_for_the_successor(self):
+        assignment, _ = self.assign(access='workspace-write')
+
+        def killed(args, cwd, env, timeout, on_start=None):
+            (Path(cwd) / 'partial.md').write_text('half done\n')
+            raise KeyboardInterrupt  # process dies: no completion, no finish_workspace
+        with tempfile.TemporaryDirectory() as tmp:
+            _, clone = self.git_origin(tmp)
+            worker = self.dev_worker(tmp, clone, killed)
+            with self.assertRaises(KeyboardInterrupt):
+                worker.run_once()
+            self.assertTrue((Path(tmp) / 'state/current.json').exists())
+            self.assertEqual(worker.recover(), True)
+            self.assertFalse((Path(tmp) / 'state/current.json').exists())
+        delivery = json.loads(base64.b64decode(next(
+            self.call('hq', 'GET', f"/v1/artifacts/{a['id']}")[1]['content_base64']
+            for a in self.get(assignment)['artifacts'] if a['name'] == 'delivery.json')))
+        self.assertEqual((delivery['pushed'], delivery['changed_files']), (True, ['partial.md']))
+        # Cross-worker continuation: a second worker with its own clone restores the verified branch (not just text),
+        # merged with a main that moved meanwhile; a marker whose commit does not match the branch tip restores nothing.
+        from types import SimpleNamespace
+        from aihub.asana.completion import CompletionMixin
+        text = CompletionMixin.handover(SimpleNamespace(attempt_artifacts=lambda aid: ({}, {'delivery.json': ({}, json.dumps(delivery).encode())})), 1)
+        self.assertIn('HQ-Resume: ', text)
+        with tempfile.TemporaryDirectory() as tmp2:
+            origin, clone2 = self.git_origin(tmp2)
+            env = dict(os.environ, GIT_AUTHOR_NAME='t', GIT_AUTHOR_EMAIL='t@x', GIT_COMMITTER_NAME='t', GIT_COMMITTER_EMAIL='t@x')
+            git = lambda *a: subprocess.run(['git', *a], cwd=clone2, env=env, check=True, capture_output=True, text=True).stdout.strip()
+            # The shared origin holds the predecessor's pushed branch and a main that moved meanwhile.
+            git('checkout', '-q', '-b', delivery['branch'])
+            (Path(clone2) / 'partial.md').write_text('half done\n')
+            git('add', '.'), git('commit', '-q', '-m', 'predecessor')
+            head = git('rev-parse', 'HEAD')
+            git('push', '-q', 'origin', f"HEAD:refs/heads/{delivery['branch']}")
+            git('checkout', '-q', 'main'), (Path(clone2) / 'newer.md').write_text('main moved\n')
+            git('add', '.'), git('commit', '-q', '-m', 'main moved'), git('push', '-q', 'origin', 'main')
+            resumed = lambda commit: f"Continue. HQ-Resume: {json.dumps({'branch': delivery['branch'], 'commit': commit})}"
+            self.sql(f"UPDATE hub.assignments SET lease_expires_at=clock_timestamp() - interval '1 second' WHERE id={assignment}")
+            self.assign(brief=resumed(head), access='workspace-write', previous_assignment_id=int(assignment),
+                        reconcile_previous=True)
+            seen = {}
+
+            def second(args, cwd, env, timeout, on_start=None):
+                seen['files'] = sorted(p.name for p in Path(cwd).iterdir() if not p.name.startswith('.'))
+                return 0, 'ok', 'ok', False
+            worker2 = self.dev_worker(tmp2, clone2, second)
+            worker2.run_once()
+            self.assertEqual(seen['files'], ['README.md', 'newer.md', 'partial.md'])
+            fresh = Path(tmp2) / 'fresh'
+            git('worktree', 'add', '-q', str(fresh), 'origin/main')
+            before = subprocess.run(['git', 'rev-parse', 'HEAD'], cwd=fresh, capture_output=True, text=True).stdout
+            self.assertFalse(worker2._restore_predecessor(resumed('0' * 40), fresh))
+            self.assertEqual(subprocess.run(['git', 'rev-parse', 'HEAD'], cwd=fresh, capture_output=True, text=True).stdout, before)
 
     def test_multibyte_provider_output_is_clipped_by_bytes_and_accepted(self):
         """Live Worker bug: Codex's "You’ve hit your usage limit" made error[-1000:] exceed 1000 bytes."""
@@ -951,18 +1041,88 @@ class WorkerProtocolTests(unittest.TestCase):
         claim = self.claim('worker-1')
         self.sql(f"UPDATE hub.assignments SET lease_expires_at = clock_timestamp() - interval '1 second' "
                  f"WHERE id = {int(both[0]['id'])}")
-        self.adapter(asana, lost_worker_recovery=False).run_once()
+        self.adapter(asana).run_once()
+        # The one non-mutating reconciliation is queued through the real coordinator guard: the unknown predecessor is
+        # closed (fenced) and the successor is linked to it.
+        recon = self.asana_assignments(gid)[0]
+        self.assertEqual((recon['request_key'], recon['state']), (f"{both[0]['request_key']}-c{both[0]['id']}", 'queued'))
+        self.assertEqual(self.get(both[0]['id'])['assignment']['state'], 'failed')
+        self.assertEqual(self.complete('worker-1', claim)[1]['error'], 'stale_fencing_token')
+        # It is unknown too: no second reconciliation, Failed with the evidence.
+        self.claim('worker-1')
+        self.sql(f"UPDATE hub.assignments SET lease_expires_at = clock_timestamp() - interval '1 second' WHERE id = {int(recon['id'])}")
+        self.adapter(asana).run_once()
         self.assertEqual(asana.tasks[gid]['section'], 'Failed')  # unresolved technical outcome, not an owner decision
-        self.assertIn('reconcile', asana.comments(gid, f'[hq-a{both[0]["id"]}:review]')[0])
+        self.assertIn('reconcile', asana.comments(gid, f'[hq-a{recon["id"]}:review]')[0])
         third = asana.owner_move(gid, 'Ready')
-        self.adapter(asana, lost_worker_recovery=False).run_once()
-        self.assertEqual(len(self.asana_assignments(gid)), 2, 'no attempt while the previous outcome is unknown')
+        self.adapter(asana).run_once()
+        self.assertEqual(len(self.asana_assignments(gid)), 3, 'no attempt while the previous outcome is unknown')
         self.assertEqual(asana.tasks[gid]['section'], 'Failed')  # unknown is not runnable; back to Failed
         self.assertIsNotNone(third)
         writes = len(asana.writes)
         self.adapter(asana, lost_worker_recovery=False).run_once()
         self.assertEqual(len(asana.writes), writes, 'a blocked authorization is reported once and not retried')
         self.assertEqual(claim['assignment']['id'], both[0]['id'])
+
+    def test_codex_quota_claude_quota_wait_then_resume_from_preserved_work_to_done(self):
+        """Acceptance: Codex quota -> Claude quota -> wait for reset -> automatic continuation from the preserved branch
+        -> Done, with real adapter/coordinator/worker boundaries, simulated provider errors and clock, and a disposable CRM
+        ledger that must show each write exactly once. No owner action after the single Ready move."""
+        gid, asana = uuid.uuid4().hex[:10], FakeAsana()
+        asana.add(gid, 'Write two leads', 'Write lead-1 and lead-2 to the CRM and record them in leads.md.')
+        asana.owner_move(gid, 'Ready')
+        adapter = lambda: self.adapter(asana, defaults={'providers': ['codex', 'claude']})
+        adapter().run_once()
+        # A strict lock never falls back: a codex-only assignment waits while codex is limited and claude is free.
+        locked, _ = self.assign()
+        self.providers('worker-1', codex='rate_limited', claude='available')
+        self.assertIn({'assignment_id': str(locked), 'reason': 'no_available_provider'}, self.claim('worker-1')['skipped'])
+        self.sql(f"UPDATE hub.assignments SET state='cancelled' WHERE id={locked}")
+        self.providers('worker-1', codex='available', claude='available')
+        ledger, calls = Path(self.tmp) / f'crm-{gid}.log', []
+
+        def agent(args, cwd, env, timeout, on_start=None):
+            provider, prompt = args[0], (args[2] if args[0] == 'claude' else args[-1])
+            calls.append(provider)
+            done = ledger.read_text().split() if ledger.exists() else []
+            if len(calls) == 1:  # codex: one CRM write and partial work, then the quota wall
+                ledger.write_text('lead-1\n')
+                (Path(cwd) / 'leads.md').write_text('lead-1\n')
+                return 1, "Error: You've hit your usage limit. Try again in 3 hours.", '', False
+            if len(calls) == 2:  # claude reconciliation: restored branch + readback only, then its own limit (no reset stated)
+                self.assertTrue((Path(cwd) / 'leads.md').exists(), 'predecessor branch restored, not just described')
+                self.assertEqual(done, ['lead-1'])
+                self.assertIn('UNKNOWN', prompt)
+                return 1, 'Error: 429 Too Many Requests. rate limit reached', '', False
+            self.assertEqual(done, ['lead-1'])  # resume: readback shows lead-1, so only lead-2 is written
+            self.assertEqual((Path(cwd) / 'leads.md').read_text(), 'lead-1\n')
+            ledger.write_text('lead-1\nlead-2\n')
+            (Path(cwd) / 'leads.md').write_text('lead-1\nlead-2\n')
+            message = 'Both leads written.\nHQ-Outcome: {"status":"success"}'
+            if provider == 'codex':
+                Path(args[args.index('-o') + 1]).write_text(message)
+                return 0, message, message, False
+            result = json.dumps({'result': message, 'is_error': False, 'permission_denials': []})
+            return 0, result, result, False
+        with tempfile.TemporaryDirectory() as tmp:
+            _, clone = self.git_origin(tmp)
+            worker = self.dev_worker(tmp, clone, agent)
+            worker.providers = ['codex', 'claude']
+            self.assertEqual(worker.run_once(), 'quota_exhausted')
+            adapter().run_once()                      # unknown effects: one reconciliation continuation, no replay
+            self.assertEqual(worker.run_once(), 'quota_exhausted')
+            adapter().run_once()                      # the limit cut the reconciliation short: queued again, not Failed
+            self.assertEqual(worker.run_once(), 'idle', 'both providers limited: bounded wait, nothing launched')
+            self.assertEqual(calls, ['codex', 'claude'])
+            self.assertNotIn(asana.tasks[gid]['section'], ('Failed', 'Review'))
+            later = worker_client.utcnow() + datetime.timedelta(hours=4)  # simulated clock: past the stated reset and the default cooldown
+            with patch.object(worker_client, 'utcnow', lambda: later):
+                self.assertEqual(worker.run_once(), 'completed')
+        adapter().run_once()
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(ledger.read_text().split(), ['lead-1', 'lead-2'], 'no duplicate CRM write')
+        self.assertEqual(asana.tasks[gid]['section'], 'Done')
+        self.assertEqual(len(self.asana_assignments(gid)), 3)
 
     def test_asana_dependency_wait_and_integrated_success(self):
         asana = FakeAsana()

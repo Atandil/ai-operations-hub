@@ -687,6 +687,64 @@ class ContinuationTests(ContinuationFixture):
         self.assertIn('Never waive acceptance', brief)
         self.asana.move.assert_not_called()
 
+    def scoped_run(self, notes, state='failed', report='Readback clean.\nHQ-Outcome: {"status":"success"}',
+                   error='Requested deployment requires a verified Hub integration.', integration=None, delivery=None):
+        """One finished attempt against the current owner description `notes` (the brief is the same text)."""
+        self.asana.task.return_value = {'notes': notes}
+        self.created[:] = [{'request_key': 'asana:t:ready:s1', 'brief': notes}]
+        contents = {'report.md': (None, report.encode()),
+                    'delivery.json': (None, json.dumps(delivery if delivery is not None else {'changed_files': []}).encode())}
+        if integration is not None:
+            contents['integration.json'] = (None, json.dumps(integration).encode())
+        self.adapter.__dict__.pop('_artifact_cache', None)
+        self.adapter.attempt_artifacts = lambda a: ({'error_summary': error}, contents)
+        self.asana.move.reset_mock()
+        self.asana.complete.reset_mock()
+        self.adapter.sync('t', 'running', self.stories, {'id': 7, 'state': state})
+
+    def test_no_change_run_closes_when_current_scope_no_longer_requires_deploy(self):
+        self.scoped_run('Fresh readback only; deploy only if production is stale.')
+        self.asana.move.assert_called_once_with('t', 'd')
+        self.asana.complete.assert_called_once_with('t')
+        self.assertEqual(self.adapter.review.call_args.args[3], 'completed')
+        self.assertIn('no longer requires', self.adapter.review.call_args.args[4][0])
+
+    def test_failed_no_change_run_stays_failed_when_scope_still_requires_deploy_or_agent_asks_for_it(self):
+        self.scoped_run('HQ-Deploy: hub-adapter\nRead back.')
+        self.asana.move.assert_called_once_with('t', 'f')
+        self.asana.complete.assert_not_called()
+        self.scoped_run('Read back only.', report='x\nHQ-Delivery: {"integrate":"main","deploy":["hub-adapter"]}\nHQ-Outcome: {"status":"success"}')
+        self.asana.move.assert_called_once_with('t', 'f')
+        self.scoped_run('Read back only.', report='x\nHQ-Outcome: {"status":"incomplete"}')
+        self.asana.move.assert_called_once_with('t', 'f')
+        self.scoped_run('Read back only.', delivery={'changed_files': ['a.py'], 'committed': True})
+        self.asana.move.assert_called_once_with('t', 'f')
+        self.scoped_run('Read back only.', error='Deployment or acceptance check failed; see integration.json.')
+        self.asana.move.assert_called_once_with('t', 'f')
+
+    def test_superseded_deploy_failure_fails_closed_when_scope_unavailable(self):
+        from aihub.asana.common import AdapterError
+        self.asana.task.side_effect = AdapterError('unavailable')
+        self.adapter.attempt_artifacts = lambda a: ({'error_summary': 'Requested deployment requires a verified Hub integration.'},
+            {'report.md': (None, b'HQ-Outcome: {"status":"success"}'), 'delivery.json': (None, b'{"changed_files": []}')})
+        with self.assertRaises(AdapterError):
+            self.adapter.sync('t', 'running', self.stories, {'id': 7, 'state': 'failed'})
+        self.asana.move.assert_not_called()
+
+    def test_completed_run_needs_receipt_for_deploy_the_current_scope_requires(self):
+        scope = 'HQ-Deploy: hub-adapter\nPublish the change.'
+        merged = {'integrated': True, 'remote_main_verified': True, 'deploy_requested': [], 'deployments': []}
+        self.scoped_run(scope, state='completed', integration=merged)  # brief never named the target: no receipt
+        self.asana.move.assert_called_once_with('t', 'f')
+        self.assertIn('without trusted evidence: hub-adapter', self.adapter.review.call_args.args[4][0])
+        self.scoped_run(scope, state='completed', integration=dict(merged, deployments=[{'name': 'other', 'deployed': True}]))
+        self.asana.move.assert_called_once_with('t', 'f')
+        self.scoped_run(scope, state='completed', integration=dict(merged, deploy_requested=['hub-adapter'],
+                                                                   deployments=[{'name': 'hub-adapter', 'deployed': True}]))
+        self.asana.move.assert_called_once_with('t', 'd')
+        self.scoped_run('Publish nothing.', state='completed')  # nothing owed: unchanged behaviour
+        self.asana.move.assert_called_once_with('t', 'd')
+
     def test_owner_blocker_fails_closed_when_current_scope_unavailable(self):
         from aihub.asana.common import AdapterError
         self.asana.task.side_effect = AdapterError('unavailable')
@@ -1003,6 +1061,17 @@ class RoutingTests(unittest.TestCase):
         self.assertNotIn(label, route('Site: https://example.org/')['requirements'])
         self.hub.call.side_effect = lambda m, p, b=None: (200, {'workers': [{'worker_key': 'worker-1', 'capabilities': ['repo:ai-ops-hub', 'git-worktree']}]})
         self.assertNotIn(label, route('Site: https://shop.example.org/')['requirements'])  # no gap is created
+
+    def test_hq_deploy_routes_to_a_worker_with_the_hook_only_when_one_offers_it(self):
+        hook = 'deploy:production'
+        route = lambda notes: self.adapter.routing({'name': 'Fix', 'notes': notes}, {'approvals': {}})  # noqa: E731
+        base = ['repo:ai-ops-hub', 'git-worktree']
+        self.hub.call.side_effect = lambda m, p, b=None: (200, {'workers': [
+            {'worker_key': 'worker-1', 'capabilities': base + [hook, 'deploy:staging']}, {'worker_key': 'worker-2', 'capabilities': base}]})
+        self.assertIn(hook, route('HQ-Deploy: staging, Production')['requirements'])
+        self.assertNotIn(hook, route('No deploy here')['requirements'])
+        self.hub.call.side_effect = lambda m, p, b=None: (200, {'workers': [{'worker_key': 'worker-2', 'capabilities': base}]})
+        self.assertNotIn(hook, route('HQ-Deploy: production')['requirements'])  # no gap is created
 
     def test_hq_worker_selects_host_independently_of_agent(self):
         route = lambda notes: self.adapter.routing({'notes': notes}, {'approvals': {}})  # noqa: E731
@@ -1392,6 +1461,19 @@ class SyncBoundaryTests(unittest.TestCase):
         a.review.assert_not_called()
         a, asana = self.run_sync('Done.' + self.ok, converging, deployed_sha=self.SHA)
         asana.complete.assert_called_once()
+
+    def test_converging_coordinator_requires_readable_marker(self):
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+
+        with TemporaryDirectory() as tmp:
+            self.adapter = asana_adapter.Adapter(Mock(), Mock(), {
+                'project_gid': 'p', 'since': '2026-10-26T00:00:00Z',
+                'deployed_sha_file': str(Path(tmp) / 'missing')})
+            merged = self.merged(deployments=[{'name': 'hub-adapter', 'converging': True}])
+            self.adapter.attempt_artifacts = Mock(return_value=({}, {
+                'integration.json': (None, json.dumps(merged).encode())}))
+            self.assertTrue(self.adapter.convergence_pending(1))
 
     def test_bad_receipts_never_close(self):
         for merged in (self.merged(deployments=[{'name': 'hub-adapter', 'deployed': False}]),

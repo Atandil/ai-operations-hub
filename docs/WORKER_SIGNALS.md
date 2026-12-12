@@ -13,3 +13,5 @@ merges, deployments and read-back; agents must not list those as `pending`.
 An incomplete run that made progress with `none` or `known` effects is continued automatically once per distinct `error`
 key; a repeated identical error on the same route (a newly validated capability route is a different method) or no progress ends Failed, `HQ-Review` goes to Review. Unknown effects queue one
 non-mutating reconciliation (state is read back, nothing is replayed); unresolved unknown effects end Failed and are re-armed by a new Ready move.
+
+A continuation brief carries a `Handover` line naming the predecessor's verified branch; the worker restores that branch (an attempt branch whose tip equals the stated commit) merged onto the current main, or starts from main on a conflict. A run that ended because the model's context or output limit was reached is continued the same way. A reconciliation cut short by a provider limit is retried after the cooldown, at most three times per lineage.

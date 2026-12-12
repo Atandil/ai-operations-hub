@@ -542,7 +542,7 @@ function assignment_routes(PDO $pdo, string $method, string $path): void
 {
     if ($method === 'POST' && $path === '/v1/assignments') {
         $a = wbody(['request_key', 'task_id', 'brief', 'providers', 'requirements', 'access', 'timeout_seconds',
-            'not_before', 'previous_assignment_id'], 65536);
+            'not_before', 'previous_assignment_id', 'reconcile_previous'], 65536);
         $requestKey = wstr($a, 'request_key', 200);
         $taskId = $a['task_id'] ?? null;
         if (!is_int($taskId) || $taskId < 1) respond(400, ['error' => 'invalid_task_id']);
@@ -557,6 +557,8 @@ function assignment_routes(PDO $pdo, string $method, string $path): void
         $notBefore = wtime(wstr($a, 'not_before', 64, false), 'not_before');
         $previous = $a['previous_assignment_id'] ?? null;
         if ($previous !== null && (!is_int($previous) || $previous < 1)) respond(400, ['error' => 'invalid_previous_assignment_id']);
+        // A non-mutating reconciliation attempt may close an `unknown` predecessor atomically (see below).
+        $reconcilePrevious = ($a['reconcile_previous'] ?? false) === true;
         $sha = hash('sha256', $brief);
         $pdo->beginTransaction();
         $q = $pdo->prepare("SELECT id FROM hub.tasks WHERE id=? AND status NOT IN ('done','cancelled') AND merged_into_task_id IS NULL");
@@ -572,7 +574,14 @@ function assignment_routes(PDO $pdo, string $method, string $path): void
             $q->execute([$previous]);
             $prior = $q->fetch(PDO::FETCH_ASSOC);
             if (!$prior || (int)$prior['task_id'] !== $taskId) { $pdo->rollBack(); respond(404, ['error' => 'previous_assignment_not_found']); }
-            if ($prior['state'] === 'unknown') { $pdo->rollBack(); respond(409, ['error' => 'reconcile_required']); }
+            if ($prior['state'] === 'unknown' && $reconcilePrevious) {
+                // The reconciliation attempt is the evidence-gathering step: it closes the unknown predecessor as failed
+                // and fences out its token in the same transaction, so there is never a second live writer. The successor
+                // verifies with readbacks only and replays nothing.
+                $pdo->prepare("UPDATE hub.assignments SET state='failed', state_reason=?, fencing_token=NULL, lease_expires_at=NULL,
+                    claim_request_id=NULL, cancel_requested=false, updated_at=clock_timestamp() WHERE id=? AND state='unknown'")
+                    ->execute(['Closed by a non-mutating reconciliation attempt; effects verified by readback, never replayed.', $previous]);
+            } elseif ($prior['state'] === 'unknown') { $pdo->rollBack(); respond(409, ['error' => 'reconcile_required']); }
             if (in_array($prior['state'], ['queued', 'deferred', 'leased'], true)) { $pdo->rollBack(); respond(409, ['error' => 'previous_assignment_active']); }
         }
         $q = $pdo->prepare('SELECT 1 FROM hub.assignments WHERE request_key=?');

@@ -11,7 +11,7 @@ import tempfile
 import time
 
 from . import dispatch
-from .worker_outcome import BUSY_EXIT, CONVERGING_HOOKS, requested_delivery
+from .worker_outcome import BUSY_EXIT, CONVERGING_HOOKS, NO_INTEGRATION_ERROR, requested_delivery
 from .worker_util import TransportError, _write_private, code_version, iso, utcnow
 
 
@@ -130,7 +130,7 @@ class DeliveryMixin:
         if not hub and wanted['deploy']:
             proof = None if pushes else self.predecessor_proof(workdir, assignment, wanted['deploy'], delivery)
             if not proof:
-                return 'failed', 'Requested deployment requires a verified Hub integration.', []
+                return 'failed', NO_INTEGRATION_ERROR, []
             error = self._deploy_all(proof, proof.pop('deploy_pending', []), assignment, proof['main_sha'])
             if proof['deployments'] and not error and all(d['deployed'] for d in proof['deployments']):
                 proof.update(deployed=True, deploy_proof=proof['deployments'][-1].get('deploy_proof'))

@@ -158,6 +158,11 @@ class RoutingMixin:
                     and not registry.capability_satisfied(label, requirements)
                     and self.workers_listed() and self.capability_gap(requirements + [label]) is None):
                 requirements.append(label)
+        # `HQ-Deploy: NAME` can only run on a worker that registered that hook (`deploy:NAME`): route there from the start,
+        # so the task is not dispatched to a host that cannot deploy. Skipped when no listed worker offers the full set.
+        hooks = [f'deploy:{n.lower()}' for n in re.split(r'[,\s]+', values.get('HQ-Deploy') or '') if re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}', n)]
+        if hooks and self.workers_listed() and self.capability_gap(list(dict.fromkeys(requirements + hooks))) is None:
+            requirements = list(dict.fromkeys(requirements + hooks))
         if executor:
             requirements = list(dict.fromkeys(requirements + [f'executor:{executor}']))
         if job:

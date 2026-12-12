@@ -30,12 +30,18 @@ class HandoffMixin:
         if state in TERMINAL or state == 'unknown':
             if state != 'cancelled' and self.revoked(task):
                 return  # owner stop since this cycle began: no continuation, recovery or outcome move (cancel_moved reports)
-            outcome = self.completion_target(aid) if state == 'completed' else None
+            superseded = state == 'failed' and self.superseded_deploy_failure(task, aid, summary)
+            outcome = self.completion_target(aid) if state == 'completed' or superseded else None
+            gap = self.delivery_gap(task, aid) if outcome else []
+            if gap:
+                outcome = None  # the latest owner scope requires a deployment the trusted receipts do not show
             if outcome and self.convergence_pending(aid):
                 return  # trusted receipts so far are complete; wait for Coordinator to converge (no AI, no new assignment)
             # Process exit 0 without a verified success claim is `incomplete`, not completed.
             claim, held = self.claimed_outcome(aid) if state != 'cancelled' else ({}, False)
-            shown = 'incomplete' if state == 'completed' and not held and claim.get('status') not in SUCCESS else state
+            shown = 'incomplete' if (state == 'completed' and not held and claim.get('status') not in SUCCESS) or claim.get('synthetic') else state
+            if superseded and outcome:
+                shown = 'completed'
             reason = (summary.get('state_reason') or '').lower()
             quota = any(term in reason for term in ('quota', 'rate limit', 'rate_limit', 'rate-limit', '429'))
             # Review is only for a genuine owner decision (the agent's HQ-Review or an advisor-confirmed decision);
@@ -67,7 +73,7 @@ class HandoffMixin:
                         return  # stays Running for the one recovery attempt
             else:
                 if (state == 'unknown' or quota) and not outcome and not held:
-                    stop = self.reconcile_unknown(task, stories, aid, claim)
+                    stop = self.reconcile_unknown(task, stories, aid, claim, quota)
                     if stop is None:
                         self.review(task, stories, aid, shown, ['Effects are unknown: a non-mutating reconciliation attempt was '
                                                                 'queued under the same authorisation; nothing is replayed.'])
@@ -77,6 +83,11 @@ class HandoffMixin:
                     unreconciled = []
                 advice, recovering = ([], False) if outcome or state == 'cancelled' else self.advise(task, aid, 'unknown' if quota else state, claim, None, held, stories)
                 advice = unreconciled + advice
+                if gap:
+                    advice.insert(0, f'Current owner scope requires deployment without trusted evidence: {", ".join(gap)}.')
+                if superseded and outcome:
+                    advice.insert(0, 'The latest owner scope no longer requires the deployment the brief named; '
+                                     'the verified no-change run is accepted.')
                 target = self.escalation_target(aid, held)
                 final = 'Done' if outcome else target.capitalize()
                 advice += [] if recovering else self.advisor_digest(aid, final)
@@ -117,7 +128,7 @@ class HandoffMixin:
         """
         return 'review' if held or self.advisor_decision(aid) or self.branch_only_success(aid) else 'failed'
 
-    def reconcile_unknown(self, task, stories, aid, claim):
+    def reconcile_unknown(self, task, stories, aid, claim, quota=False):
         """None when the one non-mutating reconciliation continuation is queued, else the reason it is not.
 
         Deterministic receipts were already tried (claimed_outcome / trusted_delivery); this is the scoped verification
@@ -129,7 +140,10 @@ class HandoffMixin:
             # UNKNOWN) is not reconciled again; an unrelated earlier recovery or continuation does not count.
             tail = re.split(r'--- HQ recovery attempt ---|--- HQ automatic continuation ---', old.get('brief') or '')[-1]
             if re.search(r'-[ca]\d+$', old['request_key']) and re.search(r'effects of (?:that run|the earlier attempt) are UNKNOWN', tail, re.I):
-                return 'the non-mutating reconciliation already ran for these unknown effects'
+                # A reconciliation attempt that a provider limit cut short (readbacks only by instruction) is retried
+                # after the cooldown, at most three times per lineage; any other end is not reconciled again.
+                if not (quota and len(re.findall(r'-c\d+', old['request_key'])) < 3):
+                    return 'the non-mutating reconciliation already ran for these unknown effects'
             return self.continue_assignment(aid, task, stories)
         except (AdapterError, KeyError, TypeError, ValueError) as error:
             return f'reconciliation could not be queued ({error.__class__.__name__})'
