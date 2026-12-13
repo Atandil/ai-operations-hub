@@ -2,6 +2,26 @@
 
 Dates are the publication date (UTC). The public edition is a portable subset of the creator's private installation; each entry lists only what was ported, tested here and is safe to publish. Client integrations, private hosts, credentials, internal records and operational notification code are never included.
 
+## 2026-12-13
+
+Ports the deterministic deployment-convergence evidence and the bounded Recovery Advisor routing diagnostics that have stabilised in the original installation since the previous refresh.
+
+### Changes and benefits
+
+- **Per-target convergence evidence.** A verified success whose `hub-worker` deployment is still converging now waits (task stays Running, no new assignment) until every registered worker offering the `deploy:hub-worker` hook reports the integrated main in its `health:v1:code:` label, or a later main it has already seen. Missing or silent workers cannot prove convergence. Workers register the new bounded `health:v1:` labels (`ts`, `running`, `code`/`codefiles`, cached `main`); no AI call or polling is involved. The existing `hub-adapter` `DEPLOYED_SHA` check is unchanged.
+- **Bounded recovery routing.** A worker that was already used is eligible again only for a genuinely different method (a capability the earlier route lacked and the worker advertises); an identical retry is refused. A rejected placement now states why (already used with an identical method, not an authorised worker, capability not advertised, owner pin, previously used and authorised workers), so the Advisor's single correction round is informed instead of blind.
+- **Continuation after a silent predecessor.** A predecessor that recorded no error identity no longer withholds a distinct-error continuation; it is stored as an explicit marker and allowed once per marker.
+
+### Compatibility
+
+- No API or database change. Workers advertise a few extra labels; an older worker simply cannot prove convergence, so a `hub-worker` deployment waits until it is upgraded.
+
+### Limitations
+
+- Verified offline with the public test suite and a fresh-clone run of the privacy gate; provider, Asana and live-host convergence use fixtures, not live services.
+- **Not ported:** the Asana gateway and Scheduler administration (coordinator-executed requests read from a runtime artifact; tied to a private Scheduler layout and not independently verified as portable), the owner-prerequisite route verification that depends on it, the Human Task Manager and Telegram layer, the daily Hub health report, disk/lag thresholds and drift alerts, job-intelligence and recruitment tooling, and all client, project-specific and deployment-hook integrations.
+- No other recent private change was judged generally useful.
+
 ## 2026-12-12
 
 Ports the recovery, quota and handover improvements that have stabilised in the original installation since 2026-12-05.

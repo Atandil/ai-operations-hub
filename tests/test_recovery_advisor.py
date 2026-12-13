@@ -197,6 +197,30 @@ class AdvisorBoundaryTests(AdvisorFixture):
                     self.assertEqual(self.created[0]['request_key'], self.key + '-a1')
                     self.assertEqual(self.created[-1]['requirements'], ['repo:x', 'worker:mac'])
 
+    def test_used_worker_with_genuinely_new_capability_is_valid_but_identical_retry_is_not(self):
+        # Every authorised worker was already used; only worker-1 advertises the capability the earlier route lacked.
+        item = advice(blocker_kind='capability_or_routing_gap', next_action='use_authorised_host_route', route_id='worker-1',
+                      capability_needed='deploy:worker-1', action_detail='Run the import on the host that holds the capability.')
+        self.run_attempt(1, self.report(owner_action='Restore access'), model=Mock(return_value=reply(item)))
+        self.assertEqual(self.created[-1]['requirements'], ['repo:x', 'deploy:worker-1', 'worker:worker-1'])
+        self.assertNotIn('Your action:', self.extra())
+
+    def test_identical_retry_and_pins_get_concrete_rejection_diagnostics(self):
+        same = advice(blocker_kind='capability_or_routing_gap', next_action='reroute_other_worker', route_id='worker-1',
+                      capability_needed='repo:x', action_detail='Continue on the same worker again.')
+        pinned = dict(same, capability_needed='deploy:worker-1', route_id='mac')
+        for item, needle in ((same, 'already used with an identical method'), (pinned, 'owner pin worker:worker-1')):
+            with self.subTest(needle=needle):
+                self.setUp()
+                if item is pinned:
+                    self.reqs += ['worker:worker-1']
+                model = Mock(return_value=reply(item))
+                for _ in range(2):
+                    self.run_attempt(1, self.report(), model=model)
+                self.assertEqual(self.created, [])
+                shown = model.call_args.args[3] + self.journal.read_text()
+                self.assertIn(needle, shown)
+
     def test_unknown_effects_keep_the_same_route_for_any_label(self):
         item = advice(blocker_kind='capability_or_routing_gap', next_action='reroute_other_worker',
                       capability_needed='deploy:worker-1', action_detail='Continue on the worker that holds the capability.')

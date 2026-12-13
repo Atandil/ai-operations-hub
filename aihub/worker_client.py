@@ -24,7 +24,7 @@ import urllib.parse
 import urllib.request
 import uuid
 
-from . import dispatch, registry, version
+from . import dispatch, registry, version, worker_health
 
 # Provider error signatures only: a bare "429" or "quota" in ordinary output (code, docs, a report) is not a limit.
 QUOTA_PATTERN = re.compile(r"usage limit|hit your limit|rate.?limit(?:ed| (?:reached|exceeded|hit))|(?:exceeded|out of|exhausted)[^\n]{0,30}quota"
@@ -218,8 +218,23 @@ class Worker(DeliveryMixin):
         labels += [f'job:{name}' for name in registry.offered_jobs(self.registry, labels)]
         return registry.advertised_capabilities(labels)
 
+    def health_labels(self):
+        """Running revision and last-seen main for convergence evidence; best effort, never blocks registration."""
+        try:
+            code = code_version()
+            root = Path(__file__).resolve().parent.parent
+            if not code['commit'] and (root / '.deployed-sha').is_file():
+                pinned = (root / '.deployed-sha').read_text().strip()
+                if re.fullmatch(r'[0-9a-f]{40}', pinned):
+                    code['commit'] = pinned
+            git = self._git if self.repo and (self.repo / '.git').exists() else None
+            return worker_health.health_labels(self.state, code, git, running=(self.state / 'current.json').exists())
+        except Exception:
+            return []
+
     def register(self):
         capabilities = self.detected_capabilities()
+        capabilities = capabilities + self.health_labels()[:max(0, 50 - len(capabilities))]  # API accepts 50 labels
         status, body = self.api.post('/v1/worker/register',
                                      {'capabilities': capabilities, 'providers': self.provider_states()})
         if status != 200:

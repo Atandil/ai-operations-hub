@@ -4,6 +4,7 @@ import re
 from pathlib import Path
 
 from .. import registry
+from ..worker_health import parse_labels
 from ..worker_outcome import BARE_DELIVERY, NO_INTEGRATION_ERROR, parse_delivery, parse_outcome, requested_delivery
 from .common import AdapterError, INTEGRATION_REQUIREMENTS
 
@@ -24,6 +25,9 @@ CONTINUATION_NOTE = '\n\n--- HQ automatic continuation ---\n'
 
 def _full_sha(value):
     return isinstance(value, str) and re.fullmatch(r'[0-9a-f]{40}', value) is not None
+
+
+MISSING_ERROR_IDENTITY = 'error-identity-not-recorded'
 
 
 class CompletionMixin:
@@ -55,23 +59,33 @@ class CompletionMixin:
             and not CompletionMixin.reconcile_pending(pending, contents)[1]
 
     def convergence_pending(self, aid):
-        """True while a verified success still waits on `hub-adapter` converging to the integrated main.
+        """True while a verified success still waits on a converging target reaching the integrated main.
 
-        Coordinator reads its own DEPLOYED_SHA; any other converging target has no readable evidence here and keeps the
-        existing semantics (Done does not wait). The task stays Running and no assignment is created meanwhile.
+        The Coordinator reads its own DEPLOYED_SHA. A converging `hub-worker` deployment is read from the `health:v1:code:` /
+        `main:` labels the workers that offer the `deploy:hub-worker` hook already register: converged when each runs the
+        integrated main, or the current main when that has moved on (main only advances by fast-forward integration, so it
+        descends from the integrated sha). A worker that is missing or reports nothing cannot prove convergence. The task
+        stays Running and no assignment is created meanwhile; no AI call is made.
         """
         _, contents = self.attempt_artifacts(aid)
         try:
             merged = json.loads(contents['integration.json'][1])
             main = merged.get('main_sha')
-            if not _full_sha(main) or not any(isinstance(d, dict) and d.get('converging') and d.get('name') == 'hub-adapter'
-                                              for d in merged.get('deployments') or []):
+            names = {d.get('name') for d in merged.get('deployments') or [] if isinstance(d, dict) and d.get('converging')}
+            if not _full_sha(main):
                 return False
-            path = Path(self.config.get('deployed_sha_file') or DEPLOYED_SHA_FILE)
-            try:
-                return path.read_text().strip() != main
-            except OSError:
-                return True  # A missing or unreadable marker cannot prove convergence.
+            if 'hub-adapter' in names:
+                path = Path(self.config.get('deployed_sha_file') or DEPLOYED_SHA_FILE)
+                try:
+                    if path.read_text().strip() != main:
+                        return True
+                except OSError:
+                    return True  # A missing or unreadable marker cannot prove convergence.
+            if 'hub-worker' not in names:
+                return False
+            rows = [parse_labels(w.get('capabilities')) for w in self.registered_workers()
+                    if 'deploy:hub-worker' in (w.get('capabilities') or [])]
+            return not rows or any(not row.get('code') or row['code'] not in (main[:12], row.get('main')) for row in rows)
         except (KeyError, ValueError, TypeError, AttributeError, OSError):
             return False
 
@@ -100,8 +114,9 @@ class CompletionMixin:
         for previous in re.findall(r'-[ca](\d+)', key):
             prior, _ = self.claimed_outcome(int(previous))
             prior_error = re.sub(r'[^a-z0-9]+', '-', str(prior.get('error') or '').lower()).strip('-')
-            if not prior_error:
-                return 'previous continuation error unavailable; cannot safely establish a distinct error'
+            # A prior run that left no error identity is stored as an explicit marker, never withholding the continuation:
+            # the marker differs from every named error, so a distinct-error continuation stays eligible (once per marker).
+            prior_error = prior_error or MISSING_ERROR_IDENTITY
             # The same error is a repeat only on the same route: a newly validated capability (another worker) is a different method.
             if error == prior_error \
                     and set(route['requirements']) <= set(self.assignment_view(int(previous))['assignment']['requirements']):

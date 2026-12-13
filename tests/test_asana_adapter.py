@@ -646,6 +646,13 @@ class ContinuationFixture(unittest.TestCase):
 
 
 class ContinuationTests(ContinuationFixture):
+    def test_missing_prior_error_identity_is_a_marker_not_a_stop(self):
+        self.assertTrue(self.run_attempt(1, self.incomplete('Pytest import error', ['step 1'])))
+        self.reports[1] = 'Partial.\nHQ-Outcome: {"status":"incomplete","completed":["step 1"],"pending":["rest"],"effects":"none"}'
+        self.assertTrue(self.run_attempt(101, self.incomplete('deploy hook timeout', ['step 1', 'step 2'])))
+        self.assertEqual(self.created[-1]['request_key'], 'asana:t:ready:s1-c1-c101')
+        self.assertNotIn('unavailable', json.dumps(self.adapter.review.call_args.args[4]))
+
     def test_one_continuation_per_ready_move(self):
         self.assertTrue(self.run_attempt(1, self.incomplete('Pytest import error', ['step 1'])))
         self.asana.move.assert_not_called()  # stays Running for the continuation
@@ -1409,7 +1416,7 @@ class SyncBoundaryTests(unittest.TestCase):
     """Real `sync` path with disposable fixtures: no live writes, assignments counted."""
     SHA = 'c' * 40
 
-    def run_sync(self, report, merged, delivery=None, deployed_sha=None, state='completed'):
+    def run_sync(self, report, merged, delivery=None, deployed_sha=None, state='completed', workers=None):
         import tempfile
         from pathlib import Path
         from unittest.mock import Mock
@@ -1437,6 +1444,7 @@ class SyncBoundaryTests(unittest.TestCase):
         asana.task.return_value = {'notes': 'Original scope'}
         a.continuation_stop = Mock(return_value='stop')
         a.review = Mock()
+        a.registered_workers = lambda: workers or []
         a.sync('t1', 'running', [], {'id': 7, 'state': state})
         return a, asana
 
@@ -1461,6 +1469,23 @@ class SyncBoundaryTests(unittest.TestCase):
         a.review.assert_not_called()
         a, asana = self.run_sync('Done.' + self.ok, converging, deployed_sha=self.SHA)
         asana.complete.assert_called_once()
+
+    def test_converging_workers_wait_for_reported_code_then_close(self):
+        conv = self.merged(deployments=[{'name': 'hub-worker', 'deployed': False, 'converging': True}])
+
+        def fleet(*codes, main=None):
+            def w(i, code):
+                labels = ['deploy:hub-worker', 'health:v1:ts:1'] + ([f'health:v1:code:{code}'] if code else []) \
+                    + ([f'health:v1:main:{main}'] if main else [])
+                return {'worker_key': f'w{i}', 'capabilities': labels}
+            return [w(i, c) for i, c in enumerate(codes)] + [{'worker_key': 'other', 'capabilities': ['repo:x']}]
+        new, old = self.SHA[:12], 'd' * 12
+        for workers in ([], fleet(new, None), fleet(new, old), fleet(old, new)):  # missing, silent, stale: wait, no new attempt
+            a, asana = self.run_sync('Done.' + self.ok, conv, workers=workers)
+            asana.complete.assert_not_called(); a.continue_assignment.assert_not_called(); a.review.assert_not_called()
+        for workers in (fleet(new, new), fleet('e' * 12, 'e' * 12, main='e' * 12)):  # exact, or a later main already running
+            a, asana = self.run_sync('Done.' + self.ok, conv, workers=workers)
+            asana.complete.assert_called_once()
 
     def test_converging_coordinator_requires_readable_marker(self):
         from tempfile import TemporaryDirectory

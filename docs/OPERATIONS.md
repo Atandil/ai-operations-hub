@@ -18,6 +18,19 @@ is used, its SQLite file. Restore into fresh storage: start `db`, `psql < hub.sq
 (applies nothing already in the ledger), start the coordinator. Only one coordinator and one worker set may be
 active; there is no failover. Test the restore procedure in your own environment; it has not been rehearsed in the public distribution.
 
+## Deployment convergence evidence
+
+A deployment through a converging hook (`hub-worker`, `hub-adapter`) that the delivering worker could not run itself is
+recorded as `converging`, and the task stays Running without a new assignment until the target is proved to run the
+integrated main. No AI call or polling task is involved:
+
+- `hub-adapter`: the Coordinator reads its own `DEPLOYED_SHA` marker (`deployed_sha_file`); a missing or unreadable marker never counts as converged.
+- `hub-worker`: every registered worker that offers the `deploy:hub-worker` hook must report `health:v1:code:<sha12>` equal to the integrated main, or equal to the `health:v1:main:` it last saw once main has moved on. A worker that is missing or silent keeps the task Running.
+
+Workers add the small `health:v1:` labels (`ts`, `running`, `code` or `codefiles`, `main`) at registration; they contain
+measurements only, never paths, logs or secrets. If a target never converges, inspect that worker and its deploy hook;
+the Hub does not restart anything.
+
 ## Upgrade and rollback
 
 Pin a release by commit digest (check the repository history). To upgrade: stop the adapter timer and

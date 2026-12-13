@@ -1,0 +1,31 @@
+"""Worker health labels: bounded, measurement-only, round-trip through the Coordinator parser."""
+import tempfile
+import unittest
+
+from aihub import worker_health as H
+
+
+class HealthLabelTests(unittest.TestCase):
+    def test_labels_carry_code_and_cached_main_and_round_trip(self):
+        calls = []
+
+        def git(*args, timeout=0):
+            calls.append(args)
+            return 'a' * 40 + '\trefs/heads/main\n'
+        with tempfile.TemporaryDirectory() as state:
+            first = H.health_labels(state, {'commit': 'b' * 40}, git, running=True, now=1000)
+            H.health_labels(state, {'commit': 'b' * 40}, git, now=1100)
+        self.assertEqual(len(calls), 1)  # main lookup is cached
+        values = H.parse_labels(['repo:x'] + first)
+        self.assertEqual((values['code'], values['main'], values['running'], values['ts']), ('b' * 12, 'a' * 12, '1', '1000'))
+
+    def test_checkout_less_worker_reports_file_digest_and_unreachable_main_is_absent(self):
+        def git(*args, timeout=0):
+            raise OSError('offline')
+        with tempfile.TemporaryDirectory() as state:
+            values = H.parse_labels(H.health_labels(state, {'commit': None, 'files_sha256': 'c' * 12}, git, now=5))
+        self.assertEqual(values, {'ts': '5', 'running': '0', 'codefiles': 'c' * 12})
+
+
+if __name__ == '__main__':
+    unittest.main()

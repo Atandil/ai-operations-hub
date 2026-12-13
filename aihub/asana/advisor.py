@@ -589,22 +589,41 @@ class AdvisorMixin:
         base = AdvisorMixin.route_requirements(old)
         chosen = advice.get('route_id')
         hint = registry.canonical_capability((advice.get('capability_needed') or '').strip())
-        same_worker_host_route = advice['next_action'] == 'use_authorised_host_route' and bool(hint)
-        eligible = [r for r in routes if not r['used'] or same_worker_host_route]
+        pins = [r for r in base if r.startswith('worker:')]
+        # A worker already used stays eligible only for a genuinely different method: a capability the previous
+        # route did not require and that the worker actually advertises. An identical retry never is.
+        changed = bool(hint) and not hint.startswith(('worker:', 'health:')) and not registry.capability_satisfied(hint, base)
+        eligible = [r for r in routes if not r['used'] or changed]
         if chosen is not None:
-            eligible = [r for r in eligible if not r['used'] and r['route_id'] == chosen]
+            eligible = [r for r in eligible if r['route_id'] == chosen]
         if hint:
             eligible = [] if hint.startswith(('worker:', 'health:')) else [
                 r for r in eligible if registry.capability_satisfied(hint, r['capabilities'])]
-        # For legacy replies prefer an unused worker, including when the action was labelled routine repair.
         unused = [r for r in eligible if not r['used']]
         eligible = unused or eligible
         if len(eligible) != 1:
-            return None, ROUTE_REJECTED + ('multiple eligible placements; choose one by route_id' if eligible else
-                                           'no eligible placement matches the proposal and authorised requirements')
+            if eligible:
+                return None, ROUTE_REJECTED + 'multiple eligible placements (' + ', '.join(
+                    r['route_id'] for r in eligible) + '); choose one by route_id'
+            known = {r['route_id']: r for r in routes}
+            why = []
+            if chosen is not None:
+                why.append(f'candidate route {chosen!r} ' + ('is not an authorised worker for the current scope' if chosen not in known
+                           else 'was already used with an identical method' if known[chosen]['used'] and not changed
+                           else 'does not advertise the proposed capability'))
+            if hint:
+                why.append(f'capability {hint!r} is advertised by '
+                           + (', '.join(r['route_id'] for r in routes if registry.capability_satisfied(hint, r['capabilities'])) or 'no authorised worker'))
+            if pins:
+                why.append('owner pin ' + ', '.join(pins))
+            used = [r['route_id'] for r in routes if r['used']]
+            return None, ROUTE_REJECTED + ('no eligible placement matches the proposal and authorised requirements; '
+                                           + '; '.join(why + [f'previously used: {", ".join(used) or "none"}; authorised: '
+                                                              f'{", ".join(known) or "none"}']))
         worker = eligible[0]
-        if worker['used'] and (not hint or registry.capability_satisfied(hint, base)):
-            return None, ROUTE_REJECTED + 'the proposed capability is already required on the previous route'
+        if worker['used'] and not changed:
+            return None, ROUTE_REJECTED + (f'route {worker["route_id"]!r} and its capability are already required on the previous route; '
+                                           'propose a different capability or worker')
         reqs = list(dict.fromkeys(base + ([hint] if hint else []) + [f'worker:{worker["route_id"]}']))
         if len(reqs) > 20:
             return None, ROUTE_REJECTED + 'the route exceeds the coordinator’s limit of 20 requirements'
