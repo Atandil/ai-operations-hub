@@ -2,6 +2,27 @@
 
 Dates are the publication date (UTC). The public edition is a portable subset of the creator's private installation; each entry lists only what was ported, tested here and is safe to publish. Client integrations, private hosts, credentials, internal records and operational notification code are never included.
 
+## 2026-12-14
+
+Ports the bounded-convergence and deterministic post-session handling fixes made in the original installation since the previous refresh.
+
+### Changes and benefits
+
+- **Fresh, fail-closed convergence evidence.** A `hub-worker` target only counts as converged when each offering worker registered within 15 minutes and reports the integrated main (or a main it has since seen). A malformed receipt, or one without the integration and remote read-back flags, holds the task instead of closing it.
+- **Compact revision label.** Workers register one `health:v1:revision:<time>.<sha>` label, placed first so it survives a nearly full capability list; it alone proves freshness and the running revision.
+- **Bounded wait.** A target that has not converged six hours (`convergence_timeout_seconds`) after the integration receipt arrived now fails with a short reason instead of holding the task indefinitely.
+- **Post-session delivery.** An incomplete run whose only pending items are deployment steps the trusted receipts cover is closed as a success once the target has converged, and a continuation brief states the verified revision; mixed, owner-only or unknown-effect pending items stay incomplete.
+- **Convergence between jobs.** Workers converge converging targets between jobs, not only when idle, and exit after replacing their own checkout so the next run loads the new code.
+
+### Compatibility
+
+- No API or database change. Older workers that lack the `revision` label are still read through `code:` and `ts:`.
+
+### Limitations
+
+- Verified offline with the public test suite and a fresh-clone privacy gate; convergence uses fixtures, not live services.
+- **Not ported:** the Asana gateway and Scheduler administration and the dependent-task release that relies on them, the owner local-takeover handback, the per-file change-history used by the private installation's convergence check, container worker release scripts, the Human Task Manager and Telegram layer, health reports and alerts, and all client, project-specific and deployment-hook integrations.
+
 ## 2026-12-13
 
 Ports the deterministic deployment-convergence evidence and the bounded Recovery Advisor routing diagnostics that have stabilised in the original installation since the previous refresh.

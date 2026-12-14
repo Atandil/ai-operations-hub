@@ -392,10 +392,10 @@ class DeliveryMixin:
         raise dispatch.Error('Main kept moving or push failed after 3 attempts; no change forced')
 
     def converge(self):
-        """Idle cycle only: bring every installed converging hook's target to origin/main.
+        """Between attempts, bring every installed converging hook's target to origin/main.
 
         Whoever changed main (any worker, the owner's Mac), Worker, Coordinator and Worker2 follow within one poll.
-        Each hook proves the running revision itself; a sha is tried once (busy targets are retried), so a
+        Each hook proves the running revision itself; failed versions are tried once per main (busy targets are retried), so a
         broken main never loops. When this host runs hub-worker, the other hooks wait until it is deployed at this
         main (a failed hub-worker holds them until the next main). Results go to the journal and `converged.json`; Coordinator reads the running
         revisions from registrations and DEPLOYED_SHA.

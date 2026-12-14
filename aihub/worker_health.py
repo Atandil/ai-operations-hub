@@ -39,6 +39,9 @@ def health_labels(state_dir, code, git=None, running=False, now=None):
     labels = [f'ts:{int(now)}', f'running:{int(bool(running))}']
     sha = code.get('commit')
     labels.append(f'code:{sha[:12]}' if sha else f'codefiles:{code.get("files_sha256")}')
+    if sha and re.fullmatch(r'[0-9a-f]{40}', sha):
+        # Busy capability lists may leave room for just one health label: this one alone proves freshness and revision.
+        labels.insert(0, f'revision:{int(now)}.{sha}')
     if git:
         main = main_lookup(state_dir, git, now=now)
         if main:
@@ -52,4 +55,7 @@ def parse_labels(capabilities):
         if isinstance(label, str) and label.startswith(PREFIX):
             key, _, value = label[len(PREFIX):].partition(':')
             values[key] = value
+    stamp, _, sha = values.get('revision', '').partition('.')
+    if stamp.isdigit() and re.fullmatch(r'[0-9a-f]{40}', sha):
+        values.update(ts=stamp, code=sha[:12])
     return values

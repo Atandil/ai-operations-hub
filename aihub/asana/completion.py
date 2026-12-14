@@ -1,6 +1,7 @@
 """Completion target, converged-deployment checks and Review comments."""
 import json
 import re
+import time
 from pathlib import Path
 
 from .. import registry
@@ -42,12 +43,13 @@ class CompletionMixin:
             claim = {'status': 'incomplete', 'error': 'context-or-output-limit', 'effects': 'known', 'synthetic': True,
                      'completed': ['partial work preserved by the wrapper (see Handover)'],
                      'pending': ['continue the original scope from the handover']}
-        if claim.get('status') == 'incomplete' and not review and self.verification_only(claim, contents):
+        if claim.get('status') == 'incomplete' and not review and self.verification_only(
+                claim, contents, converged=not self.convergence_pending(aid)):
             claim = dict(claim, status='success')
         return claim, review
 
     @staticmethod
-    def verification_only(claim, contents):
+    def verification_only(claim, contents, *, converged=False):
         """An incomplete run whose every Pending item the wrapper's trusted evidence already covers.
 
         Same conservative reconciliation as the continuation brief (`reconcile_pending`); unknown effects, no
@@ -56,24 +58,29 @@ class CompletionMixin:
         pending = [str(p) for p in claim.get('pending') or []]
         return bool(pending) and not str(claim.get('owner_action') or '').strip() \
             and claim.get('effects') in CONTINUE_EFFECTS \
-            and not CompletionMixin.reconcile_pending(pending, contents)[1]
+            and not CompletionMixin.reconcile_pending(pending, contents, converged=converged)[1]
 
     def convergence_pending(self, aid):
         """True while a verified success still waits on a converging target reaching the integrated main.
 
-        The Coordinator reads its own DEPLOYED_SHA. A converging `hub-worker` deployment is read from the `health:v1:code:` /
-        `main:` labels the workers that offer the `deploy:hub-worker` hook already register: converged when each runs the
-        integrated main, or the current main when that has moved on (main only advances by fast-forward integration, so it
-        descends from the integrated sha). A worker that is missing or reports nothing cannot prove convergence. The task
+        The Coordinator reads its own DEPLOYED_SHA. A converging `hub-worker` deployment is read from the
+        `health:v1:revision:` (or `code:`) and `main:` labels of every worker that offers the `deploy:hub-worker` hook:
+        converged when each reports a fresh registration and runs the integrated main, or the current main when that has
+        moved on (main only advances by fast-forward integration, so it descends from the integrated sha). A worker that
+        is missing, silent or stale cannot prove convergence, and a malformed receipt holds rather than closes. The task
         stays Running and no assignment is created meanwhile; no AI call is made.
         """
         _, contents = self.attempt_artifacts(aid)
+        if 'integration.json' not in contents:
+            return False
         try:
             merged = json.loads(contents['integration.json'][1])
             main = merged.get('main_sha')
             names = {d.get('name') for d in merged.get('deployments') or [] if isinstance(d, dict) and d.get('converging')}
-            if not _full_sha(main):
+            if not names:
                 return False
+            if not merged.get('integrated') or not merged.get('remote_main_verified') or not _full_sha(main):
+                return True
             if 'hub-adapter' in names:
                 path = Path(self.config.get('deployed_sha_file') or DEPLOYED_SHA_FILE)
                 try:
@@ -85,9 +92,23 @@ class CompletionMixin:
                 return False
             rows = [parse_labels(w.get('capabilities')) for w in self.registered_workers()
                     if 'deploy:hub-worker' in (w.get('capabilities') or [])]
-            return not rows or any(not row.get('code') or row['code'] not in (main[:12], row.get('main')) for row in rows)
+            return not rows or any(
+                not row.get('code') or row['code'] not in (main[:12], row.get('main'))
+                or not 0 <= time.time() - int(row.get('ts') or 0) <= FRESH_SECONDS for row in rows)
         except (KeyError, ValueError, TypeError, AttributeError, OSError):
+            return True
+
+    def convergence_expired(self, aid):
+        """True once the integration receipt is older than `convergence_timeout_seconds` (default 6 h)."""
+        from .common import parse_time
+        attempt, contents = self.attempt_artifacts(aid)
+        try:
+            meta, _ = contents['integration.json']
+            stamp = (meta or {}).get('created_at') or attempt.get('finished_at')
+            ts = parse_time(stamp or '').timestamp()
+        except (KeyError, ValueError, TypeError, AttributeError):
             return False
+        return time.time() - ts > int(self.config.get('convergence_timeout_seconds') or 21600)
 
     def continuation_stop(self, aid, reconcile_owner=False):
         """Allow one continuation for each distinct reported error, without replaying unknown effects."""
@@ -299,11 +320,11 @@ class CompletionMixin:
         _, contents = self.attempt_artifacts(aid)
         ref = lambda name: f' (artifact {self.hub.url}/v1/artifacts/{contents[name][0]["id"]})' \
             if name in contents and contents[name][0] else ''
-        facts, open_ = self.reconcile_pending(pending, contents)
+        facts, open_ = self.reconcile_pending(pending, contents, converged=not self.convergence_pending(aid))
         return '; '.join(f + (ref('integration.json') if f.startswith('private main') else '') for f in facts), open_
 
     @staticmethod
-    def reconcile_pending(pending, contents):
+    def reconcile_pending(pending, contents, *, converged=False):
         """(trusted facts, Pending items left open) from delivery.json / integration.json only.
 
         Evidence counts when it is well-formed and error-free: a merged, remote-read-back main and deployments
@@ -337,6 +358,9 @@ class CompletionMixin:
                     and d.get('deployed') is True and not d.get('converging') and not merged.get('deploy_error')):
                 done[name.lower()] = sha
                 facts.append(f'deployed+verified {name} {json.dumps(proof, sort_keys=True)[:200]}')
+            elif d.get('converging') and converged and main_ok and not merged.get('deploy_error'):
+                done[str(name).lower()] = 'compatible'  # accepts an unspecified revision only
+                facts.append(f'verified running {name} at the required revision or a compatible descendant')
             elif d.get('converging'):
                 facts.append(f'{d.get("name")} still converging (not verified)')
 

@@ -35,10 +35,14 @@ class HandoffMixin:
             gap = self.delivery_gap(task, aid) if outcome else []
             if gap:
                 outcome = None  # the latest owner scope requires a deployment the trusted receipts do not show
-            if outcome and self.convergence_pending(aid):
+            claim, held = self.claimed_outcome(aid) if state != 'cancelled' else ({}, False)
+            residual = claim.get('status') == 'incomplete' and claim.get('effects') in ('known', 'none')
+            if not held and (outcome or residual) and self.convergence_pending(aid):
+                if self.convergence_expired(aid):  # bounded: an actionable failure, not an endless hold
+                    self.review(task, stories, aid, 'delivery failed', ['Required target did not converge before timeout.'])
+                    self.move_terminal(task, aid, 'failed')
                 return  # trusted receipts so far are complete; wait for Coordinator to converge (no AI, no new assignment)
             # Process exit 0 without a verified success claim is `incomplete`, not completed.
-            claim, held = self.claimed_outcome(aid) if state != 'cancelled' else ({}, False)
             shown = 'incomplete' if (state == 'completed' and not held and claim.get('status') not in SUCCESS) or claim.get('synthetic') else state
             if superseded and outcome:
                 shown = 'completed'

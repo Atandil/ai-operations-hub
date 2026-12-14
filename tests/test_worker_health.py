@@ -26,6 +26,13 @@ class HealthLabelTests(unittest.TestCase):
             values = H.parse_labels(H.health_labels(state, {'commit': None, 'files_sha256': 'c' * 12}, git, now=5))
         self.assertEqual(values, {'ts': '5', 'running': '0', 'codefiles': 'c' * 12})
 
+    def test_compact_revision_label_comes_first_and_alone_proves_code_and_freshness(self):
+        labels = H.health_labels(tempfile.gettempdir(), {'commit': 'b' * 40}, None, now=1000)
+        self.assertEqual(labels[0], f'health:v1:revision:1000.{"b" * 40}')
+        values = H.parse_labels(labels[:1])
+        self.assertEqual((values['ts'], values['code']), ('1000', 'b' * 12))
+        self.assertNotIn('code', H.parse_labels(['health:v1:revision:1000.nothex']))
+
 
 if __name__ == '__main__':
     unittest.main()

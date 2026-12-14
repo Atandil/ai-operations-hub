@@ -25,11 +25,16 @@ recorded as `converging`, and the task stays Running without a new assignment un
 integrated main. No AI call or polling task is involved:
 
 - `hub-adapter`: the Coordinator reads its own `DEPLOYED_SHA` marker (`deployed_sha_file`); a missing or unreadable marker never counts as converged.
-- `hub-worker`: every registered worker that offers the `deploy:hub-worker` hook must report `health:v1:code:<sha12>` equal to the integrated main, or equal to the `health:v1:main:` it last saw once main has moved on. A worker that is missing or silent keeps the task Running.
+- `hub-worker`: every registered worker that offers the `deploy:hub-worker` hook must have registered within 15 minutes and report the running revision (`health:v1:revision:<unix time>.<sha>`, or `health:v1:code:<sha12>`) equal to the integrated main, or equal to the `health:v1:main:` it last saw once main has moved on. A worker that is missing, silent or stale keeps the task Running.
+- A receipt that is malformed or lacks the integration and remote read-back flags holds the task; it never closes it.
+- **Bounded wait.** If a target has not converged `convergence_timeout_seconds` (default 21600, six hours) after the integration receipt reached the Coordinator, the task fails with a one-line reason instead of waiting for ever.
+- **Post-session handling.** An incomplete run whose only pending items are deployment steps the receipts cover is closed as a success once the target has converged; any other pending item, owner action or unknown effect keeps it incomplete.
 
-Workers add the small `health:v1:` labels (`ts`, `running`, `code` or `codefiles`, `main`) at registration; they contain
-measurements only, never paths, logs or secrets. If a target never converges, inspect that worker and its deploy hook;
-the Hub does not restart anything.
+Workers add the small `health:v1:` labels (`revision`, `ts`, `running`, `code` or `codefiles`, `main`) at registration; they
+contain measurements only, never paths, logs or secrets. The compact `revision` label is placed first so it survives when
+the capability list is nearly full. Workers converge between jobs (even with a full queue) and exit after replacing their
+own checkout so the next timer run loads the new code. If a target never converges, inspect that worker and its deploy
+hook; the Hub does not restart anything.
 
 ## Upgrade and rollback
 

@@ -2,6 +2,7 @@
 Coordinator API is covered in test_worker_protocol.py (test_asana_*)."""
 import io
 import json
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch, Mock
@@ -932,12 +933,20 @@ class ContinuationRoutingTests(ContinuationFixture):
                                     'Run the regression tests', 'Deploy other-worker'])
         self.adapter.attempt_artifacts = lambda a: ({}, {'report.md': (None, text.encode()),
                                                          'integration.json': ({'id': 2025}, json.dumps(merged).encode())})
-        self.adapter.sync('t', 'running', self.stories, {'id': 1, 'state': 'completed'})
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        with TemporaryDirectory() as tmp:
+            marker = Path(tmp, 'DEPLOYED_SHA')
+            self.adapter.config['deployed_sha_file'] = str(marker)
+            self.adapter.sync('t', 'running', self.stories, {'id': 1, 'state': 'completed'})
+            self.assertEqual(self.created, [])  # still converging: hold, no new assignment
+            marker.write_text('a' * 40)
+            self.adapter.sync('t', 'running', self.stories, {'id': 1, 'state': 'completed'})
         brief = self.created[-1]['brief']
         self.assertIn('private main ' + 'a' * 40, brief)
         self.assertIn('/v1/artifacts/2025', brief)
-        self.assertIn('hub-adapter still converging', brief)
-        self.assertIn('Pending: ["Deploy hub-adapter", "Run the regression tests", "Deploy other-worker"]', brief)
+        self.assertIn('verified running hub-adapter', brief)
+        self.assertIn('Pending: ["Run the regression tests", "Deploy other-worker"]', brief)
 
     def test_unverified_delivery_keeps_pending(self):
         merged = {'integrated': True, 'remote_main_verified': False, 'deployments': [{'name': 'hub-worker', 'deployed': False}]}
@@ -1475,7 +1484,7 @@ class SyncBoundaryTests(unittest.TestCase):
 
         def fleet(*codes, main=None):
             def w(i, code):
-                labels = ['deploy:hub-worker', 'health:v1:ts:1'] + ([f'health:v1:code:{code}'] if code else []) \
+                labels = ['deploy:hub-worker', f'health:v1:ts:{int(time.time())}'] + ([f'health:v1:code:{code}'] if code else []) \
                     + ([f'health:v1:main:{main}'] if main else [])
                 return {'worker_key': f'w{i}', 'capabilities': labels}
             return [w(i, c) for i, c in enumerate(codes)] + [{'worker_key': 'other', 'capabilities': ['repo:x']}]
@@ -1486,6 +1495,36 @@ class SyncBoundaryTests(unittest.TestCase):
         for workers in (fleet(new, new), fleet('e' * 12, 'e' * 12, main='e' * 12)):  # exact, or a later main already running
             a, asana = self.run_sync('Done.' + self.ok, conv, workers=workers)
             asana.complete.assert_called_once()
+
+    def test_stale_registration_or_malformed_receipt_holds_and_revision_label_proves_convergence(self):
+        conv = self.merged(deployments=[{'name': 'hub-worker', 'deployed': False, 'converging': True}])
+        now = int(time.time())
+        fleet = lambda ts, labels: [{'worker_key': 'w', 'capabilities': ['deploy:hub-worker', f'health:v1:ts:{ts}', *labels]}]
+        code = f'health:v1:code:{self.SHA[:12]}'
+        for workers in (fleet(now - 3600, [code]), fleet(now, [])):  # stale ts, no revision: cannot prove convergence
+            a, asana = self.run_sync('Done.' + self.ok, conv, workers=workers)
+            asana.complete.assert_not_called()
+        revision = [f'health:v1:revision:{now}.{self.SHA}']  # one compact label carries timestamp and revision
+        a, asana = self.run_sync('Done.' + self.ok, conv, workers=[
+            {'worker_key': 'w', 'capabilities': ['deploy:hub-worker', *revision]}])
+        asana.complete.assert_called_once()
+        _, asana = self.run_sync('Done.' + self.ok, {'deployments': 'x', 'integrated': True})  # malformed: hold, never close
+        asana.complete.assert_not_called()
+
+    def test_expired_convergence_fails_actionably_and_converged_pending_verification_closes(self):
+        conv = self.merged(deployments=[{'name': 'hub-worker', 'deployed': False, 'converging': True}])
+        a, asana = self.run_sync('Done.' + self.ok, conv, workers=[])
+        a.convergence_expired = lambda aid: True
+        a.move_terminal = Mock()
+        a.review = Mock()
+        a.sync('t', 'running', [], {'id': 1, 'state': 'completed'})
+        a.move_terminal.assert_called_once_with('t', 1, 'failed')
+        a.review.assert_called_once()
+        # An incomplete run whose only pending item is the verification of a target that has since converged is a success.
+        claim = {'status': 'incomplete', 'effects': 'known', 'pending': ['Deploy hub-worker']}
+        contents = {'integration.json': (None, json.dumps(conv).encode()), 'delivery.json': (None, b'{}')}
+        self.assertFalse(a.verification_only(claim, contents))
+        self.assertTrue(a.verification_only(claim, contents, converged=True))
 
     def test_converging_coordinator_requires_readable_marker(self):
         from tempfile import TemporaryDirectory

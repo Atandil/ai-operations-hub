@@ -306,10 +306,13 @@ class Worker(DeliveryMixin):
         if any((self.state / 'pending').glob('*.json')):
             return 'delivery_pending'
         self.register()
+        # Preserve a persisted claim after transport loss. Converge between jobs, even when the queue is full,
+        # and reload the process after replacing its own checkout.
+        if not (self.state / 'claim.json').exists():
+            if self.converge().get('hub-worker', {}).get('deployed'):
+                return 'worker_updated'
         status, claim = self._claim()
         if status != 200 or not claim or not claim.get('assignment'):
-            if status == 200:
-                self.converge()
             return 'idle' if status == 200 else f'claim_failed:{status}'
         _write_private(self.state / 'current.json',
                        {'attempt_id': claim['attempt_id'], 'fencing_token': claim['fencing_token']})
