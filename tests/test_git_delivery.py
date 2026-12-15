@@ -300,8 +300,10 @@ class GitDelivery(unittest.TestCase):
         self.assertEqual(self.main(), before)
         return out
 
-    def test_no_diff_continuation_reuses_trusted_predecessor_integration(self):
-        status, error, extra = self.deliver_again(*self.continuation())
+    def test_new_ready_authorisation_reuses_trusted_predecessor_integration(self):
+        workdir, artifacts = self.continuation()
+        self.assignment['request_key'] = 'asana:123:ready:789'
+        status, error, extra = self.deliver_again(workdir, artifacts)
         self.assertEqual((status, error), ('completed', None))
         record = self.record(extra)
         self.assertTrue(record['integrated'] and record['deployed'] and record['remote_main_verified'])
@@ -317,13 +319,18 @@ class GitDelivery(unittest.TestCase):
             with self.subTest(tweak=tweak):
                 self.setUp()
                 status, error, _ = self.deliver_again(*self.continuation(tweak))
-                self.assertEqual((status, error), ('failed', 'Requested deployment requires a verified Hub integration.'))
+                self.assertEqual(status, 'failed')
+                self.assertIn('Requested deployment requires a verified Hub integration.', error)
 
     def test_no_diff_continuation_deploys_only_targets_the_verified_chain_left_undeployed(self):
         """A577 -> A587 -> A641: main was integrated earlier but never deployed; a deploy-only run deploys it once."""
         def forged(docs):
             docs['integration.json']['deployments'][1]['converging'] = True
-        cases = [lambda d: d['integration.json']['deployments'].pop(), forged,
+        def stopped_before_deploy(docs):
+            integration = docs['integration.json']
+            integration['deploy_error'] = 'Project repository unavailable'
+            integration['deployments'][1].update(deployed=False, deploy_proof={'preflight_failed': True})
+        cases = [lambda d: d['integration.json']['deployments'].pop(), forged, stopped_before_deploy,
                  lambda d: d['integration.json']['deployments'][0]['deploy_proof'].update(deployed_sha='0' * 40)]
         for tweak in cases:
             with self.subTest(tweak=tweak):
@@ -339,6 +346,8 @@ class GitDelivery(unittest.TestCase):
                 self.assertTrue(record['deployed'] and 'deploy_pending' not in record)
                 self.assertEqual(record['main_sha'], before)
                 self.assertEqual(len(record['deployments']), 2)
+                ran = Path(self.tmp.name) / 'ran'
+                self.assertEqual(len(ran.read_text().splitlines()), 1)
 
     def test_deploy_only_continuation_refuses_when_main_moved_or_hook_fails(self):
         workdir, artifacts = self.continuation(lambda d: d['integration.json']['deployments'].pop())

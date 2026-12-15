@@ -128,7 +128,10 @@ class DeliveryMixin:
         delivery = json.loads(base64.b64decode(next(a['content_base64'] for a in artifacts if a['name'] == 'delivery.json')))
         hub = wanted['integrate'] and delivery.get('remote_verified') and delivery.get('changed_files')
         if not hub and wanted['deploy']:
-            proof = None if pushes else self.predecessor_proof(workdir, assignment, wanted['deploy'], delivery)
+            try:
+                proof = None if pushes else self.predecessor_proof(workdir, assignment, wanted['deploy'], delivery)
+            except dispatch.Error as exc:
+                return 'failed', f'{NO_INTEGRATION_ERROR} {exc}', []
             if not proof:
                 return 'failed', NO_INTEGRATION_ERROR, []
             error = self._deploy_all(proof, proof.pop('deploy_pending', []), assignment, proof['main_sha'])
@@ -185,14 +188,16 @@ class DeliveryMixin:
         return None
 
     def predecessor_proof(self, workdir, assignment, deploy, delivery):
-        """integration.json for a no-diff continuation whose predecessor chain already verified the integration, else None.
+        """integration.json for a no-diff continuation whose predecessor chain already verified the integration.
 
-        Only the linked previous assignments of the same task count (request_key `<previous>-c<id>` or `-a<id>`; a no-diff
-        failed hop is walked past, at most 5), with the first trusted delivery.json/integration.json pair read from the
-        coordinator by digest: branch pushed and read back, main merged and read back, no error recorded. Requested targets
+        Only linked previous assignments of the same task count (a continuation, recovery, or a fresh Asana Ready
+        authorisation). Walk past a hop with no receipt pair, at most 5, and read the first pair from the coordinator
+        by digest: branch pushed and read back, main merged and read back. A hook that explicitly reports it stopped
+        before any deployment can be retried for that exact revision. Requested targets
         already `deployed` (not converging) at that main SHA are reused; the rest are listed in `deploy_pending` and deployed
         by the caller for the verified checkout head, which must contain that main SHA and still be the remote main tip.
-        Nothing is merged or deployed twice.
+        Nothing is merged or deployed twice. Returns None when there is nothing to reuse; raises `dispatch.Error` with the
+        reason when the chain exists but cannot be trusted.
         """
         prev = assignment.get('previous_assignment_id')
         if delivery.get('changed_files') or not prev:
@@ -205,9 +210,12 @@ class DeliveryMixin:
             for _ in range(5):
                 view = fetch(f'/v1/worker/assignments/{prev}')
                 old = view['assignment']
+                old_key = old['request_key']
+                ready = re.fullmatch(r'(asana:[0-9]+:ready:)[0-9]+', key)
+                same_asana_task = ready and re.fullmatch(rf'{re.escape(ready[1])}[0-9]+(?:-[ac][0-9]+)*', old_key)
                 if (str(old['task_id']) != str(assignment['task_id']) or int(old['id']) != int(prev)
-                        or key not in (f"{old['request_key']}-c{prev}", f"{old['request_key']}-a{prev}")):
-                    return None
+                        or (not same_asana_task and key not in (f'{old_key}-c{prev}', f'{old_key}-a{prev}'))):
+                    raise dispatch.Error('The previous assignment is not linked to this authorisation.')
                 found = {}
                 for meta in view['artifacts']:
                     if meta['name'] in ('integration.json', 'delivery.json'):
@@ -216,40 +224,47 @@ class DeliveryMixin:
                     break
                 key, prev = old['request_key'], old.get('previous_assignment_id')  # no pair here: look one hop back
                 if not prev:
-                    return None
+                    raise dispatch.Error('No linked predecessor has both delivery and integration receipts.')
             else:
-                return None
+                raise dispatch.Error('No delivery and integration receipt pair was found in the last five assignments.')
             if found['integration.json']['attempt_id'] != found['delivery.json']['attempt_id']:
-                return None
+                raise dispatch.Error('The delivery and integration receipts belong to different attempts.')
             docs = {}
             for name, meta in found.items():
                 art = fetch(f"/v1/worker/artifacts/{meta['id']}")
                 raw = base64.b64decode(art['content_base64'])
                 if hashlib.sha256(raw).hexdigest() != meta['sha256'] or art.get('sha256') != meta['sha256']:
-                    return None
+                    raise dispatch.Error('A predecessor receipt did not match its recorded digest.')
                 docs[name] = json.loads(raw)
             old_delivery, merged = docs['delivery.json'], docs['integration.json']
             main = merged['main_sha']
             done = {d['name']: d for d in merged['deployments'] if d.get('deployed') and not d.get('converging')
                     and (d.get('deploy_proof') or {}).get('deployed_sha') == main}
+            failed = [d for d in merged['deployments'] if not d.get('deployed') and not d.get('converging')]
             if (not old_delivery.get('remote_verified') or not old_delivery.get('changed_files')
                     or old_delivery.get('head_commit') != merged.get('head_commit')
                     or not merged.get('integrated') or not merged.get('remote_main_verified')
-                    or any(merged.get(k) for k in ('integration_error', 'deploy_error', 'push_error'))
-                    or not re.fullmatch(r'[0-9a-f]{40}', main)
-                    or any(not d.get('deployed') and not d.get('converging') for d in merged['deployments'])):
-                return None
+                    or merged.get('integration_error') or merged.get('push_error')
+                    or not re.fullmatch(r'[0-9a-f]{40}', main)):
+                raise dispatch.Error('The predecessor receipt does not verify integration to main.')
+            if ((merged.get('deploy_error') and not failed)
+                    or any((d.get('deploy_proof') or {}).get('preflight_failed') is not True for d in failed)):
+                raise dispatch.Error('The previous deployment did not prove it stopped before changing the target.')
             head = delivery['head_commit']
             if subprocess.run(['git', 'merge-base', '--is-ancestor', main, head], cwd=workdir).returncode:
-                return None
+                raise dispatch.Error('The integrated revision is not an ancestor of the current checkout.')
             pending = [name for name in deploy if name not in done]
             if pending:  # deploy only what the verified chain leaves undeployed, and only the live remote main tip
+                if failed and main != head:
+                    raise dispatch.Error('Main has moved since the failed preflight. Verify the new revision before deploying.')
                 tip = self._git('ls-remote', 'origin', 'refs/heads/main', cwd=workdir).split()
                 if not tip or tip[0] != head:
-                    return None
+                    raise dispatch.Error('The current checkout no longer matches remote main.')
                 main = head
-        except (KeyError, ValueError, TypeError, AttributeError, TransportError, subprocess.SubprocessError):
-            return None
+        except dispatch.Error:
+            raise
+        except (KeyError, ValueError, TypeError, AttributeError, TransportError, subprocess.SubprocessError) as exc:
+            raise dispatch.Error('The predecessor receipts or remote main could not be read.') from exc
         return {'branch': delivery.get('branch'), 'head_commit': head, 'integrated': True,
                 'remote_main_verified': True, 'main_sha': main, 'idempotent': True, 'deployed': not pending,
                 'deploy_requested': deploy, 'deployments': [done[name] for name in deploy if name in done], 'pushes': [],

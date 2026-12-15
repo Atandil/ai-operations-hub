@@ -43,10 +43,26 @@ class CompletionMixin:
             claim = {'status': 'incomplete', 'error': 'context-or-output-limit', 'effects': 'known', 'synthetic': True,
                      'completed': ['partial work preserved by the wrapper (see Handover)'],
                      'pending': ['continue the original scope from the handover']}
+        if not claim and not review:
+            claim = self.job_claim(contents)
         if claim.get('status') == 'incomplete' and not review and self.verification_only(
                 claim, contents, converged=not self.convergence_pending(aid)):
             claim = dict(claim, status='success')
         return claim, review
+
+    @staticmethod
+    def job_claim(contents):
+        """A registry script job writes no report: its own `result.json` (known job, exit 0, valid `complete`) is the success claim.
+
+        Any other job result (incomplete, blocked, non-zero exit, malformed) yields no claim, so a genuine failure stays a failure."""
+        try:
+            doc = json.loads(contents['result.json'][1])
+            known = doc['job'] in registry.load()['jobs']
+        except (KeyError, ValueError, TypeError, registry.RegistryError):
+            return {}
+        if known and doc.get('exit_code') == 0 and registry.normalize_result(doc)['status'] == 'complete':
+            return {'status': 'success', 'effects': 'none', 'synthetic': True}
+        return {}
 
     @staticmethod
     def verification_only(claim, contents, *, converged=False):

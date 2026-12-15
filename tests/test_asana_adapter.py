@@ -1558,3 +1558,22 @@ class SyncBoundaryTests(unittest.TestCase):
                       f'"pending":["merge into main"],"effects":"known",{extra}}}\n')
             _, asana = self.run_sync(report, self.merged())
             asana.complete.assert_not_called()
+
+
+class JobClaimTest(unittest.TestCase):
+    """A report-less script job's own result.json is the outcome claim."""
+    DOC = {'job': 'selftest.echo', 'exit_code': 0, 'status': 'complete', 'summary': 'ok', 'artifacts': [],
+           'cost_class': 'script', 'detail': {}}
+
+    def claim(self, **change):
+        from aihub.asana.completion import CompletionMixin
+        return CompletionMixin.job_claim({'result.json': ({}, json.dumps({**self.DOC, **change}).encode())})
+
+    def test_complete_exit_zero_is_success(self):
+        self.assertEqual(self.claim()['status'], 'success')
+
+    def test_failures_and_malformed_results_give_no_claim(self):
+        for change in ({'status': 'incomplete'}, {'status': 'blocked'}, {'exit_code': 1}, {'job': 'unknown.job'}, {'status': 'weird'}):
+            self.assertEqual(self.claim(**change), {}, change)
+        from aihub.asana.completion import CompletionMixin
+        self.assertEqual(CompletionMixin.job_claim({}), {})

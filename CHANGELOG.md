@@ -2,6 +2,25 @@
 
 Dates are the publication date (UTC). The public edition is a portable subset of the creator's private installation; each entry lists only what was ported, tested here and is safe to publish. Client integrations, private hosts, credentials, internal records and operational notification code are never included.
 
+## 2026-12-15
+
+Ports two fixes made in the original installation since the previous refresh and refreshes the usage evidence.
+
+### Changes and benefits
+
+- **Retry after a deployment that stopped early.** A deploy-only continuation may reuse the predecessor's verified integration, so nothing is merged twice, when a hook explicitly proved it stopped before changing the target, and only while the checkout is still the remote `main` tip. A fresh Asana Ready authorisation on the same task counts as a linked predecessor. An untrustworthy chain (unlinked task, missing or mismatching receipts, moved `main`) now fails with a stated reason instead of a generic one.
+- **Report-less script jobs.** A registry job that writes no report is closed as a success only from its own `result.json` (known job, exit code 0, valid `complete`); any other result gives no claim, so a genuine failure stays a failure.
+- **Usage evidence.** `docs/EXAMPLE.md` carries the 15 December 2026 figures with the 9 December snapshot kept, their limitations, and one generic recovery case.
+
+### Compatibility
+
+- No API or database change.
+
+### Limitations
+
+- Verified offline with the public test suite and a fresh-clone privacy gate; deployment reuse uses fixtures, not live services. The usage figures describe the private installation and are not a benchmark.
+- **Not ported:** the Asana gateway and Scheduler administration, the local-takeover handback, the free-text OpenRouter job, the deterministic mail pre-filter and job-intelligence tooling (specific to a private mailbox and its rules), release scripts for specific sites, and all client, project-specific and deployment-hook integrations. Recovery Advisor and capability-routing behaviour is unchanged since the 14 December edition.
+
 ## 2026-12-14
 
 Ports the bounded-convergence and deterministic post-session handling fixes made in the original installation since the previous refresh.
