@@ -21,6 +21,8 @@ GRANT UPDATE (status, finished_at, exit_code, result_summary, error_summary, sub
     ON hub.task_attempts TO hub_runtime;
 GRANT USAGE ON SEQUENCE hub.workers_id_seq, hub.assignments_id_seq, hub.artifacts_id_seq,
     hub.progress_events_id_seq TO hub_runtime;
+-- worker capability model (migration 007): the runtime only reads grants; the administrator syncs them from Git
+GRANT SELECT ON hub.worker_grant_sets, hub.worker_grants TO hub_runtime;
 
 ALTER ROLE hub_runtime SET statement_timeout = '15s';
 COMMIT;

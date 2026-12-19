@@ -143,7 +143,7 @@ class RoutingMixin:
         if required is not None:
             if required != required.lower():
                 raise ConfigError('HQ-Requires labels must be lowercase.')
-            labels = [registry.canonical_capability(label) for label in required.replace(',', ' ').split()]
+            labels = required.replace(',', ' ').split()
             if not labels or any(label not in INTEGRATION_REQUIREMENTS and not registry.TYPED_REQUIREMENT.fullmatch(label) for label in labels):
                 raise ConfigError('HQ-Requires must list supported integration labels: '
                                   + ', '.join(INTEGRATION_REQUIREMENTS)
@@ -154,7 +154,7 @@ class RoutingMixin:
         # names the site to a worker offering its access from the start; skipped when no worker can satisfy the full set.
         text = f"{info.get('name') or ''}\n{info.get('notes') or ''}".lower()
         for host, label in (self.config.get('site_requirements') or {}).items():
-            if (str(host).lower() in text and label == registry.canonical_capability(label)
+            if (str(host).lower() in text
                     and not registry.capability_satisfied(label, requirements)
                     and self.workers_listed() and self.capability_gap(requirements + [label]) is None):
                 requirements.append(label)

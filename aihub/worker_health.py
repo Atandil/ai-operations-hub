@@ -1,4 +1,4 @@
-"""Small, bounded worker health labels (`health:v1:*`) registered with the capabilities.
+"""Small, bounded worker health labels (`health:v1:*`), registered as the separate `health` object.
 
 Every value is a measurement or absent; paths, logs and secrets never appear. The Coordinator reads `code:` (the revision
 the worker runs) and `main:` (the main it last saw) to prove per-target convergence without any AI call.
@@ -55,6 +55,18 @@ def parse_labels(capabilities):
         if isinstance(label, str) and label.startswith(PREFIX):
             key, _, value = label[len(PREFIX):].partition(':')
             values[key] = value
+    stamp, _, sha = values.get('revision', '').partition('.')
+    if stamp.isdigit() and re.fullmatch(r'[0-9a-f]{40}', sha):
+        values.update(ts=stamp, code=sha[:12])
+    return values
+
+
+def of(worker):
+    """Health values of a worker listing (its versioned `health` object)."""
+    health = worker.get('health')
+    if not isinstance(health, dict):
+        return {}
+    values = {k: str(v) for k, v in health.items() if k != 'v' and v is not None}
     stamp, _, sha = values.get('revision', '').partition('.')
     if stamp.isdigit() and re.fullmatch(r'[0-9a-f]{40}', sha):
         values.update(ts=stamp, code=sha[:12])

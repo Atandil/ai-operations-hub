@@ -8,6 +8,7 @@
 | `HUB_DB_ADMIN_USER`, `HUB_DB_ADMIN_PASSWORD` | `hub_admin`, – | Administrator used **only** by init for the role, migrations and grants. |
 | `HUB_SECRETS_DIR` | `/secrets` | Where `config.json` and token files are written (mode 0700 / 0600). |
 | `HUB_WORKERS` | `worker-1` | Comma-separated worker ids; one token each. |
+| `HUB_WORKER_GRANTS` | `config/worker-grants.json` | Optional owner-declared grants file; copy `config/worker-grants.example.json` (placeholders only). Compose reads `/secrets/worker-grants.json`. |
 
 Init is idempotent: re-running keeps the runtime password and every token, applies only new migrations (checksum
 mismatch aborts), and re-applies grants. Tokens are written to files and never printed. `config.json` stores
@@ -68,7 +69,7 @@ python3 -m aihub.worker_client --url https://hub.example.org --token-file /etc/a
 `--check` prints local readiness (CLI versions, login state, repo) with no network use. One invocation is one poll
 cycle; run it from a timer (`deploy/systemd/`). Opt-in switches: `--agent-shell` (let Claude run shell commands),
 `--deploy-hook NAME=PATH`, `--pre-integration-check` (before merging to main, run the changed `tests/test_*.py` modules on the merge tree; Ruff, if installed, is advisory and never blocks. Changed Python files must always compile),
-`--github-token-file`, `--advertise-ssh-config`,
+`--github-token-file`,
 `--allow-loopback-http` (loopback only). Install the agent CLI and log in **as the worker user** first; Hub never
 copies or reads CLI credentials.
 

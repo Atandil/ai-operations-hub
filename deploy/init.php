@@ -2,7 +2,7 @@
 declare(strict_types=1);
 // Idempotent coordinator bootstrap: runtime role, migrations, grants, config and tokens.
 // Environment: HUB_DB_HOST, HUB_DB_PORT, HUB_DB_NAME, HUB_DB_ADMIN_USER, HUB_DB_ADMIN_PASSWORD,
-//              HUB_SECRETS_DIR, HUB_WORKERS (comma-separated worker ids, default "worker-1").
+//              HUB_WORKER_GRANTS (optional grants file), HUB_SECRETS_DIR, HUB_WORKERS (comma-separated worker ids, default "worker-1").
 // Re-running keeps existing passwords and tokens. Token values are written to files, never printed.
 if (PHP_SAPI !== 'cli') { http_response_code(404); exit; }
 umask(0077);
@@ -37,12 +37,18 @@ echo $exists ? "Runtime role: kept.\n" : "Runtime role: created.\n";
 $tmp = "$dir/.migration-" . bin2hex(random_bytes(4)) . '.php';
 file_put_contents($tmp, '<?php return ' . var_export($admin, true) . ';');
 passthru(escapeshellarg(PHP_BINARY) . ' ' . escapeshellarg(dirname(__DIR__) . '/api/bin/migrate.php') . ' ' . escapeshellarg($tmp), $code);
-unlink($tmp);
-if ($code !== 0) exit(1);
+if ($code !== 0) { unlink($tmp); exit(1); }
 
-// 3. Grants.
+// 3. Database grants, then the owner's worker grants (config/worker-grants.json, see the .example file) when present.
 $pdo->exec((string)file_get_contents(dirname(__DIR__) . '/database/grants.sql'));
 echo "Grants applied.\n";
+$workerGrants = $env('HUB_WORKER_GRANTS', dirname(__DIR__) . '/config/worker-grants.json');
+if (is_file($workerGrants)) {
+    passthru(escapeshellarg(PHP_BINARY) . ' ' . escapeshellarg(dirname(__DIR__) . '/api/bin/sync-worker-grants.php') . ' '
+        . escapeshellarg($workerGrants) . ' ' . escapeshellarg($tmp), $code);
+    if ($code !== 0) { unlink($tmp); exit(1); }
+}
+unlink($tmp);
 
 // 4. API configuration and tokens (only hashes in config.json).
 $configPath = "$dir/config.json";

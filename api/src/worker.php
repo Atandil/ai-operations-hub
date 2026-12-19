@@ -52,11 +52,68 @@ function wstr(array $a, string $key, int $max, bool $required = true): ?string
 function wlabels(array $a, string $key, int $maxItems): array
 {
     $v = $a[$key] ?? [];
-    if (!is_array($v) || !array_is_list($v) || count($v) > $maxItems) respond(400, ['error' => 'invalid_' . $key]);
-    foreach ($v as $label) {
-        if (!is_string($label) || !preg_match('/^[a-z0-9][a-z0-9:._-]{0,79}$/D', $label)) respond(400, ['error' => 'invalid_' . $key]);
+    if (!is_array($v) || !array_is_list($v)) respond(400, ['error' => 'invalid_' . $key, 'reason' => 'not_a_list']);
+    if (count($v) > $maxItems) respond(400, ['error' => 'invalid_' . $key, 'reason' => 'too_many', 'count' => count($v), 'max' => $maxItems]);
+    foreach ($v as $i => $label) {
+        if (!is_string($label) || !preg_match('/^[a-z0-9][a-z0-9:._-]{0,79}$/D', $label)) {
+            respond(400, ['error' => 'invalid_' . $key, 'reason' => 'bad_label', 'index' => $i,
+                'label' => is_string($label) ? substr($label, 0, 80) : gettype($label)]);
+        }
     }
     return array_values(array_unique($v));
+}
+
+// Capability model (docs/CAPABILITY_LABELS.md): facts are what the host observes and are accepted as reported;
+// every other label is a grant, effective only when the owner's grants (hub.worker_grants, synced from Git) list it.
+const WORKER_FACT_PREFIXES = ['os:', 'cli:', 'runtime:', 'executor:', 'job:'];
+
+// Grant-class labels whose evidence is on the worker host itself (token file, push key, configured hook, web access):
+// a worker must still report them for the grant to be effective; the other grants are owner-declared.
+function wlabel_is_observed(string $label): bool
+{
+    return in_array($label, ['api:github', 'api:openrouter'], true)
+        || str_starts_with($label, 'deploy:') || str_starts_with($label, 'git:') || str_starts_with($label, 'web:');
+}
+
+function wlabel_is_fact(string $label): bool
+{
+    if ($label === 'git-worktree') return true;
+    foreach (WORKER_FACT_PREFIXES as $prefix) if (str_starts_with($label, $prefix)) return true;
+    return false;
+}
+
+/** Optional best-effort health object: invalid input is dropped and reported, never an error. */
+function whealth(mixed $h): array
+{
+    if ($h === null) return [null, null];
+    if (!is_array($h) || ($h !== [] && array_is_list($h)) || count($h) > 40) return [null, 'not_an_object_or_too_large'];
+    foreach ($h as $k => $v) {
+        if (!is_string($k) || !preg_match('/^[a-z0-9_]{1,40}$/D', $k)
+            || !(is_string($v) || is_int($v) || is_float($v) || is_bool($v) || $v === null)
+            || (is_string($v) && strlen($v) > 120)) return [null, 'bad_entry:' . substr((string)$k, 0, 40)];
+    }
+    return [$h, null];
+}
+
+/**
+ * The single place that turns what a worker reported into what it may claim. Called at registration, claim,
+ * reroute and listing, so a grant edit takes effect without waiting for the worker's next registration.
+ * $w: worker_key, reported, denied (JSON text). Returns [effective, ungranted].
+ * A worker without a grant set is not seeded: it reports facts only and holds no grants.
+ */
+function worker_effective(PDO $pdo, array $w): array
+{
+    $reported = array_values(array_filter(json_decode($w['reported'], true) ?: [], fn($c) => !str_starts_with($c, 'worker:')));
+    $denied = json_decode($w['denied'], true) ?: [];
+    $q = $pdo->prepare('SELECT label FROM hub.worker_grants WHERE worker_key=? ORDER BY label');
+    $q->execute([$w['worker_key']]);
+    $granted = $q->fetchAll(PDO::FETCH_COLUMN);
+    $facts = array_filter($reported, 'wlabel_is_fact');
+    $claimed = array_diff($reported, $facts);
+    // Grants the host cannot observe are effective unless a probe denied them; observed ones also have to be reported.
+    $base = array_filter(array_diff($granted, $denied), fn($g) => !wlabel_is_observed($g) || in_array($g, $claimed, true));
+    $effective = [...$facts, ...$base, 'worker:' . $w['worker_key']];
+    return [array_values(array_unique($effective)), array_values(array_diff($claimed, $granted))];
 }
 
 /** A full sudo facility includes narrower operations on the same host and target. */
@@ -163,30 +220,36 @@ function worker_entry(string $method, string $path): never
     $maxAge = max(60, (int)($config['provider_evidence_max_age_seconds'] ?? 900));
 
     if ($path === '/v1/worker/register') {
-        $a = wbody(['capabilities', 'providers']);
-        // `worker:<key>` is the host identity behind `HQ-Worker`; it comes from the token, never from the worker's claim.
-        $caps = array_values(array_filter(wlabels($a, 'capabilities', 50), fn($c) => !str_starts_with($c, 'worker:')));
-        $caps[] = 'worker:' . strtolower($key);
+        $a = wbody(['facts', 'denied', 'health', 'providers'], 65536);
+        $reported = array_values(array_filter(wlabels($a, 'facts', 300), fn($c) => !str_starts_with($c, 'worker:')));
+        $denied = wlabels($a, 'denied', 300);
+        [$health, $healthRejected] = whealth($a['health'] ?? null);
         $pdo->beginTransaction();
-        $q = $pdo->prepare("INSERT INTO hub.workers (worker_key, capabilities) VALUES (?, ?::jsonb)
-            ON CONFLICT (worker_key) DO UPDATE SET capabilities=EXCLUDED.capabilities, last_seen_at=clock_timestamp()
+        $q = $pdo->prepare("INSERT INTO hub.workers (worker_key, reported, denied, health)
+            VALUES (?, ?::jsonb, ?::jsonb, ?::jsonb)
+            ON CONFLICT (worker_key) DO UPDATE SET reported=EXCLUDED.reported, denied=EXCLUDED.denied,
+                health=EXCLUDED.health, last_seen_at=clock_timestamp()
             RETURNING id");
-        $q->execute([$key, json_encode($caps)]);
+        $q->execute([$key, json_encode($reported), json_encode($denied), $health === null ? null : json_encode($health)]);
         $workerId = (string)$q->fetchColumn();
+        // `worker:<key>` is the host identity behind `HQ-Worker`; it comes from the token, never from the worker's claim.
+        [$caps, $ungranted] = worker_effective($pdo, ['worker_key' => $key, 'reported' => json_encode($reported), 'denied' => json_encode($denied)]);
         if (isset($a['providers'])) {
             if (!is_array($a['providers']) || !array_is_list($a['providers'])) respond(400, ['error' => 'invalid_providers']);
             store_provider_status($pdo, $workerId, $a['providers']);
         }
         $pdo->commit();
-        respond(200, ['worker' => $key, 'worker_id' => $workerId, 'capabilities' => $caps]);
+        respond(200, ['worker' => $key, 'worker_id' => $workerId, 'capabilities' => $caps,
+            'ungranted' => $ungranted, 'health_rejected' => $healthRejected]);
     }
 
-    $q = $pdo->prepare('UPDATE hub.workers SET last_seen_at=clock_timestamp() WHERE worker_key=? RETURNING id, capabilities');
+    $q = $pdo->prepare('UPDATE hub.workers SET last_seen_at=clock_timestamp() WHERE worker_key=?
+        RETURNING id, worker_key, reported, denied');
     $q->execute([$key]);
     $worker = $q->fetch(PDO::FETCH_ASSOC);
     if (!$worker) respond(409, ['error' => 'worker_not_registered']);
     $workerId = $worker['id'];
-    $caps = json_decode($worker['capabilities'], true);
+    $caps = worker_effective($pdo, $worker)[0];
 
     if ($path === '/v1/worker/providers') {
         $a = wbody(['providers']);
@@ -382,10 +445,10 @@ function prestart_reroute_blocker(PDO $pdo, array $row, string $attemptId, strin
     $q->execute([$row['id']]);
     if ((int)$q->fetchColumn() > 0) return 'the single reroute was already used';
     $maxAge = max(60, (int)(hub_config()['provider_evidence_max_age_seconds'] ?? 900));
-    $q = $pdo->prepare("SELECT w.id, w.capabilities FROM hub.workers w WHERE w.id<>?");
+    $q = $pdo->prepare("SELECT w.id, w.worker_key, w.reported, w.denied FROM hub.workers w WHERE w.id<>?");
     $q->execute([$workerId]);
     foreach ($q->fetchAll(PDO::FETCH_ASSOC) as $other) {
-        $caps = json_decode($other['capabilities'], true);
+        $caps = worker_effective($pdo, $other)[0];
         if (array_filter($required, fn($r) => !wcapability_satisfied($r, $caps))) continue;
         $s = $pdo->prepare("SELECT p.key FROM hub.worker_provider_status s JOIN hub.agent_providers p ON p.id=s.provider_id
             WHERE s.worker_id=? AND s.state IN ('available','low_quota')
@@ -708,11 +771,13 @@ function assignment_routes(PDO $pdo, string $method, string $path): void
         respond(200, $row);
     }
     if ($method === 'GET' && $path === '/v1/workers') {
-        $workers = $pdo->query('SELECT id, worker_key, capabilities, registered_at, last_seen_at FROM hub.workers ORDER BY id')->fetchAll(PDO::FETCH_ASSOC);
+        $workers = $pdo->query('SELECT id, worker_key, reported, denied, health, registered_at, last_seen_at FROM hub.workers ORDER BY id')->fetchAll(PDO::FETCH_ASSOC);
         $status = $pdo->query('SELECT s.worker_id, p.key AS provider, s.state, s.evidence, s.source, s.observed_at, s.reset_at
             FROM hub.worker_provider_status s JOIN hub.agent_providers p ON p.id=s.provider_id ORDER BY s.worker_id, p.key')->fetchAll(PDO::FETCH_ASSOC);
         foreach ($workers as &$w) {
-            $w['capabilities'] = json_decode($w['capabilities'], true);
+            [$w['capabilities'], $w['ungranted']] = worker_effective($pdo, $w);
+            $w['health'] = $w['health'] === null ? null : json_decode($w['health'], true);
+            unset($w['reported'], $w['denied']);
             $w['providers'] = array_values(array_filter($status, fn($s) => $s['worker_id'] === $w['id']));
         }
         respond(200, ['workers' => $workers]);

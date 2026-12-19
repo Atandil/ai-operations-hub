@@ -11,7 +11,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from aihub import worker_client as wc
+from aihub import dispatch, worker_client as wc
 
 ENV = dict(os.environ, GIT_AUTHOR_NAME='t', GIT_AUTHOR_EMAIL='t@x', GIT_COMMITTER_NAME='t', GIT_COMMITTER_EMAIL='t@x')
 
@@ -34,7 +34,7 @@ class GitDelivery(unittest.TestCase):
         git('push', '--quiet', str(self.origin), 'main', cwd=seed)
         git('clone', '--quiet', str(self.origin), str(self.clone))
         (root / 'work').mkdir()
-        self.worker = wc.Worker(wc.Api('http://x', 't', allow_http=True), root / 'state', root / 'work', [], ['claude'],
+        self.worker = wc.Worker(wc.Api('http://x', 't', allow_http=True), root / 'state', root / 'work', ['claude'],
                                 repo=self.clone, push=True, preflight=lambda p: None)
         # A live lease: every external write is preceded by the authorisation heartbeat (see tests/test_delivery_guard.py).
         self.worker.fence, self.worker.fence_flags = (3, 'tok'), {'cancelled': False, 'fenced': False}
@@ -462,6 +462,18 @@ class GitDelivery(unittest.TestCase):
         self.assertTrue(record['integrated'] and record['main_ts'] > 0)
         self.assertFalse(record['deployed'])
         self.assertEqual(record['deployments'], [{'name': 'hub-worker', 'deployed': False, 'converging': True}])
+
+    def test_failed_registration_still_converges_and_does_not_claim(self):
+        worker = self.worker
+        with patch.object(worker, 'register', side_effect=dispatch.Error('Registration failed: 400 invalid_facts')), \
+                patch.object(worker, '_claim') as claim, \
+                patch.object(worker, 'converge', return_value={'hub-worker': {'deployed': False}}) as converge:
+            self.assertEqual(worker.run_once(), 'register_failed')
+            converge.assert_called_once()
+            claim.assert_not_called()
+        with patch.object(worker, 'register', side_effect=dispatch.Error('x')), \
+                patch.object(worker, 'converge', return_value={'hub-worker': {'deployed': True}}):
+            self.assertEqual(worker.run_once(), 'worker_updated')
 
     def test_idle_convergence_runs_each_hook_once_per_main_and_retries_busy(self):
         root, calls = Path(self.tmp.name), Path(self.tmp.name) / 'calls'

@@ -147,7 +147,11 @@ class WorkerProtocolTests(unittest.TestCase):
         """Run the real deploy/init.php against an empty database, twice, then serve the API with `php -S`."""
         subprocess.run(cls.psql_base + ['-d', 'postgres', '-c', 'CREATE DATABASE hub_test'], check=True, capture_output=True)
         secrets_dir = Path(cls.tmp) / 'secrets'
-        init_env = dict(cls.fixture_env, HUB_DB_HOST=cls.sock, HUB_DB_PORT=str(cls.pgport), HUB_DB_NAME='hub_test',
+        grants = Path(cls.tmp) / 'worker-grants.json'
+        grants.write_text(json.dumps({'workers': {
+            'worker-1': {'grants': ['api:github', 'repo:ai-ops-hub', 'ssh:host-b:alex', 'ssh:dev:root', 'ssh:coordinator:root']},
+            'worker-2': {'grants': ['ssh:coordinator:root', 'local-model']}}}))
+        init_env = dict(cls.fixture_env, HUB_WORKER_GRANTS=str(grants), HUB_DB_HOST=cls.sock, HUB_DB_PORT=str(cls.pgport), HUB_DB_NAME='hub_test',
                         HUB_DB_ADMIN_USER='hub', HUB_DB_ADMIN_PASSWORD='', HUB_SECRETS_DIR=str(secrets_dir),
                         HUB_WORKERS='worker-1,worker-2')
         init = ['php', str(ROOT / 'deploy/init.php')]
@@ -218,7 +222,7 @@ class WorkerProtocolTests(unittest.TestCase):
 
     def setUp(self):
         for who, caps in (('worker-1', ['os:linux', 'repo:ai-ops-hub']), ('worker-2', ['os:macos', 'local-model'])):
-            status, _ = self.call(who, 'POST', '/v1/worker/register', {'capabilities': caps})
+            status, _ = self.call(who, 'POST', '/v1/worker/register', {'facts': caps})
             self.assertEqual(status, 200)
             self.providers(who, codex='available', claude='available')
 
@@ -253,14 +257,14 @@ class WorkerProtocolTests(unittest.TestCase):
 
     # --- deployment rehearsal ---------------------------------------------------------
     def test_init_script_deploys_once_and_runtime_role_is_restricted(self):
-        self.assertEqual(self.first_output.count('Applied:'), 7)
+        self.assertEqual(self.first_output.count('Applied:'), 10)
         for expected in ('Runtime role: created.', 'Grants applied.', 'Coordinator API token written to',
                          'Worker token for worker-1 written to', 'Worker token for worker-2 written to'):
             self.assertIn(expected, self.first_output)
         for token in self.tokens.values():
             self.assertNotIn(token, self.first_output)
         self.assertEqual(self.rerun_output.count('Applied:'), 0)
-        self.assertEqual(self.rerun_output.count('Unchanged:'), 7)
+        self.assertEqual(self.rerun_output.count('Unchanged:'), 10)
         self.assertIn('Runtime role: kept.', self.rerun_output)
         self.assertIn('Worker token for worker-1: kept.', self.rerun_output)
         self.assertEqual(oct(self.config_path.stat().st_mode & 0o777), '0o600')
@@ -268,9 +272,74 @@ class WorkerProtocolTests(unittest.TestCase):
         self.assertNotIn(self.tokens['hq'], self.config_path.read_text())  # only hashes are stored
         role = self.sql("SELECT rolsuper, rolcreaterole, rolbypassrls FROM pg_roles WHERE rolname='hub_runtime'")
         self.assertEqual(role, 'f|f|f')
+        # A clean install starts with the capability model: grants synced from the file, no stored capability list.
+        self.assertEqual(self.sql("SELECT string_agg(label, ' ' ORDER BY label) FROM hub.worker_grants WHERE worker_key='worker-1'"), 'api:github repo:ai-ops-hub ssh:coordinator:root ssh:dev:root ssh:host-b:alex')
+        self.assertEqual(self.sql("""SELECT string_agg(column_name, ',' ORDER BY column_name) FROM information_schema.columns
+            WHERE table_schema='hub' AND table_name='workers' AND column_name IN ('capabilities','reported','denied','health','ungranted')"""),
+            'denied,health,reported')
         self.assertEqual(self.sql("SELECT has_table_privilege('hub_runtime','hub.artifacts','DELETE')"), 'f')
+        self.assertEqual(self.sql("SELECT has_table_privilege('hub_runtime','hub.worker_grants','INSERT')"), 'f')
         self.assertEqual(self.sql("SELECT has_table_privilege('hub_runtime','hub.tasks','DELETE')"), 'f')
         self.assertEqual(self.sql("SELECT has_schema_privilege('hub_runtime','public','CREATE')"), 'f')
+
+    def grant(self, worker, label):
+        if self.sql(f"INSERT INTO hub.worker_grants VALUES ('{worker}', '{label}') ON CONFLICT DO NOTHING RETURNING 1"):
+            self.addCleanup(self.sql, f"DELETE FROM hub.worker_grants WHERE worker_key='{worker}' AND label='{label}'")
+
+    def effective(self, worker):
+        workers = {w['worker_key']: w for w in self.call('hq', 'GET', '/v1/workers')[1]['workers']}
+        return workers[worker]
+
+    def regrant(self, worker, labels):
+        self.sql(f"DELETE FROM hub.worker_grants WHERE worker_key='{worker}'")
+        for label in labels:
+            self.sql(f"INSERT INTO hub.worker_grants VALUES ('{worker}', '{label}')")
+
+    # --- capability model: grants, facts, health ---------------------------------------
+    def test_enforced_grants_drop_self_declared_permissions_and_revocation_is_immediate(self):
+        self.regrant('worker-2', ['api:github', 'repo:ai-ops-hub', 'sudo:host-a:root'])
+        status, reply = self.call('worker-2', 'POST', '/v1/worker/register', {'facts': [
+            'os:linux', 'cli:codex', 'api:github', 'ssh:coordinator:root', 'api:asana', 'repo:ai-ops-hub']})
+        self.assertEqual(status, 200)
+        self.assertEqual(sorted(reply['ungranted']), ['api:asana', 'ssh:coordinator:root'])
+        self.assertEqual(sorted(reply['capabilities']), sorted(
+            ['os:linux', 'cli:codex', 'api:github', 'sudo:host-a:root', 'repo:ai-ops-hub', 'worker:worker-2']))
+        ssh = self.assign(requirements=['ssh:coordinator:root'])[0]
+        self.assertIn({'assignment_id': str(ssh), 'reason': 'missing_capabilities'}, self.claim('worker-2')['skipped'])
+        sudo = self.assign(requirements=['sudo:host-a:root:apt'])[0]  # a granted full sudo covers its scopes
+        self.assertEqual(self.claim('worker-2')['assignment']['id'], str(sudo))
+        self.sql("DELETE FROM hub.worker_grants WHERE worker_key='worker-2' AND label='sudo:host-a:root'")  # revocation, no re-register
+        self.assertNotIn('sudo:host-a:root', self.effective('worker-2')['capabilities'])
+        self.regrant('worker-2', ['ssh:coordinator:root', 'local-model'])
+
+    def test_worker_without_a_grant_set_holds_only_its_facts(self):
+        self.sql("DELETE FROM hub.worker_grant_sets WHERE worker_key='worker-2'")
+        self.addCleanup(self.sql, "INSERT INTO hub.worker_grant_sets (worker_key) VALUES ('worker-2') ON CONFLICT DO NOTHING")
+        _, reply = self.call('worker-2', 'POST', '/v1/worker/register', {'facts': ['os:linux', 'sudo:host-a:root']})
+        self.assertEqual(sorted(reply['capabilities']), ['os:linux', 'worker:worker-2'])
+        self.assertEqual(reply['ungranted'], ['sudo:host-a:root'])
+
+    def test_grants_minus_denied_plus_facts_and_separate_health(self):
+        self.regrant('worker-2', ['api:github', 'git:push', 'web:fetch', 'ssh:coordinator:root'])
+        health = {'ts': '1766000000', 'running': '0', 'disk_free_gb': 12.5}
+        status, reply = self.call('worker-2', 'POST', '/v1/worker/register', {
+            'facts': ['os:linux', 'cli:codex', 'sudo:host-a:root', 'web:fetch'], 'denied': ['ssh:coordinator:root'], 'health': health})
+        self.assertEqual(status, 200, reply)
+        self.assertEqual(sorted(reply['capabilities']), ['cli:codex', 'os:linux', 'web:fetch', 'worker:worker-2'])  # api:github and git:push are granted but not observed
+        self.assertEqual(reply['ungranted'], ['sudo:host-a:root'])
+        self.assertEqual(self.effective('worker-2')['health'], health)
+        bad = self.call('worker-2', 'POST', '/v1/worker/register', {'facts': ['os:linux'], 'health': {'Bad Key': 1}})[1]
+        self.assertEqual((bad['health_rejected'].split(':')[0]), 'bad_entry')  # never a registration error
+        self.assertEqual(self.call('worker-2', 'POST', '/v1/worker/register', {'capabilities': ['os:linux']})[0], 400)
+        self.regrant('worker-2', ['ssh:coordinator:root', 'local-model'])
+
+    def test_register_failures_are_attributed(self):
+        status, reply = self.call('worker-2', 'POST', '/v1/worker/register', {'facts': [f'os:l{i}' for i in range(301)]})
+        self.assertEqual((status, reply['reason'], reply['count'], reply['max']), (400, 'too_many', 301, 300))
+        status, reply = self.call('worker-2', 'POST', '/v1/worker/register', {'facts': ['os:linux', 'Bad Label']})
+        self.assertEqual((status, reply['reason'], reply['index'], reply['label']), (400, 'bad_label', 1, 'Bad Label'))
+        status, _ = self.call('worker-2', 'POST', '/v1/worker/register', {'facts': [f'os:l{i}' for i in range(150)]})
+        self.assertEqual(status, 200)  # no label-count ceiling below the body limit
 
     # --- authentication and identity -------------------------------------------------
     def test_tokens_are_scoped_and_requests_are_idempotent(self):
@@ -284,7 +353,7 @@ class WorkerProtocolTests(unittest.TestCase):
         self.assertEqual(self.call('hq', 'POST', '/v1/assignments', body), (200, {'assignment_id': assignment, 'replayed': True}))
         self.assertEqual(self.call('hq', 'POST', '/v1/assignments', {**body, 'brief': 'Different'})[0], 409)
         workers = {w['worker_key']: w for w in self.call('hq', 'GET', '/v1/workers')[1]['workers']}
-        self.assertEqual(workers['worker-1']['capabilities'], ['os:linux', 'repo:ai-ops-hub', 'worker:worker-1'])
+        self.assertLessEqual({'os:linux', 'repo:ai-ops-hub', 'worker:worker-1'}, set(workers['worker-1']['capabilities']))
         self.assertEqual({p['provider'] for p in workers['worker-1']['providers']}, {'codex', 'claude'})
 
     def test_lost_claim_response_replays_same_lease(self):
@@ -316,7 +385,7 @@ class WorkerProtocolTests(unittest.TestCase):
 
     def test_explicit_boiler_requirement_excludes_worker_without_it(self):
         self.call('worker-1', 'POST', '/v1/worker/register',
-                  {'capabilities': ['os:linux', 'repo:ai-ops-hub', 'ssh:host-b:alex']})
+                  {'facts': ['os:linux', 'repo:ai-ops-hub', 'ssh:host-b:alex']})
         assignment, _ = self.assign(requirements=['ssh:host-b:alex'])
         self.assertIn({'assignment_id': str(assignment), 'reason': 'missing_capabilities'}, self.claim('worker-2')['skipped'])
         claim = self.claim('worker-1')
@@ -358,7 +427,7 @@ class WorkerProtocolTests(unittest.TestCase):
         self.assertEqual(self.claim('worker-1')['assignment']['id'], assignment)
 
     def test_cap_integration_requirements_wait_without_creating_attempts(self):
-        aid, body = self.assign(requirements=['repo:ai-ops-hub', 'asana', 'github-api'])
+        aid, body = self.assign(requirements=['repo:ai-ops-hub', 'api:asana', 'api:github'])
         before = self.sql('SELECT count(*) FROM hub.task_attempts')
         for _ in range(3):
             self.assertIsNone(self.claim('worker-1')['assignment'])
@@ -367,11 +436,10 @@ class WorkerProtocolTests(unittest.TestCase):
         status, replay = self.call('hq', 'POST', '/v1/assignments', body)
         self.assertEqual(status, 200)
         self.assertEqual(str(replay['assignment_id']), str(aid))
-        self.call('worker-1', 'POST', '/v1/worker/register',
-                  {'capabilities': ['repo:ai-ops-hub', 'asana']})
-        self.assertIsNone(self.claim('worker-1')['assignment'])
-        self.call('worker-1', 'POST', '/v1/worker/register',
-                  {'capabilities': ['repo:ai-ops-hub', 'asana', 'github-api']})
+        self.grant('worker-1', 'api:asana')  # the owner adds the grant; no re-register
+        self.call('worker-1', 'POST', '/v1/worker/register', {'facts': ['repo:ai-ops-hub']})
+        self.assertIsNone(self.claim('worker-1')['assignment'])  # api:github is observed evidence: reported by the worker or absent
+        self.call('worker-1', 'POST', '/v1/worker/register', {'facts': ['repo:ai-ops-hub', 'api:github']})
         first = self.claim('worker-1', 'cap-selected-request')
         second = self.claim('worker-1', 'cap-selected-request')
         self.assertEqual(str(first['assignment']['id']), str(aid))
@@ -383,7 +451,7 @@ class WorkerProtocolTests(unittest.TestCase):
         aid, body = self.assign(requirements=caps)
         sha = hashlib.sha256(body['brief'].encode()).hexdigest()
         before = self.sql('SELECT count(*) FROM hub.task_attempts')
-        self.call('worker-1', 'POST', '/v1/worker/register', {'capabilities': caps})
+        self.call('worker-1', 'POST', '/v1/worker/register', {'facts': caps})
         claim = self.claim('worker-1')
         self.assertIsNone(claim['assignment'])
         self.assertIn({'assignment_id': str(aid), 'reason': 'local_execution_retired'}, claim['skipped'])
@@ -405,7 +473,7 @@ class WorkerProtocolTests(unittest.TestCase):
         before = self.sql('SELECT count(*) FROM hub.task_attempts')
         self.assertIn({'assignment_id': str(aid), 'reason': 'missing_capabilities'}, self.claim('worker-2')['skipped'])
         self.call('worker-1', 'POST', '/v1/worker/register',
-                  {'capabilities': ['os:linux', 'repo:ai-ops-hub', 'ssh:dev:root']})
+                  {'facts': ['os:linux', 'repo:ai-ops-hub', 'ssh:dev:root']})
         first = self.claim('worker-1', 'ssh-routed')
         second = self.claim('worker-1', 'ssh-routed')
         self.assertEqual(str(first['assignment']['id']), str(aid))
@@ -585,7 +653,7 @@ class WorkerProtocolTests(unittest.TestCase):
     # --- the Python worker client against the real coordinator -----------------------
     def worker(self, tmp, run):
         api = worker_client.Api(self.base, self.tokens['worker-1'], allow_http=True)
-        return worker_client.Worker(api, Path(tmp) / 'state', tmp, ['os:linux'], ['codex'],
+        return worker_client.Worker(api, Path(tmp) / 'state', tmp, ['codex'],
                                     heartbeat_seconds=1, preflight=lambda provider: None, run=run)
 
     def test_worker_client_spools_and_redelivers_full_report(self):
@@ -739,7 +807,7 @@ class WorkerProtocolTests(unittest.TestCase):
     # --- pre-start access denial: one atomic reroute ---------------------
     def denial_setup(self, **extra):
         for who in ('worker-2', 'worker-1'):
-            self.call(who, 'POST', '/v1/worker/register', {'capabilities': ['os:linux', 'ssh:coordinator:root']})
+            self.call(who, 'POST', '/v1/worker/register', {'facts': ['os:linux', 'ssh:coordinator:root']})
             self.providers(who, codex='available', claude='available')
         aid, _ = self.assign(requirements=['ssh:coordinator:root'], **extra)
         return aid
@@ -775,11 +843,12 @@ class WorkerProtocolTests(unittest.TestCase):
         again = self.claim('worker-1')
         self.assertEqual(self.denied('worker-1', again)[1]['assignment_state'], 'failed')
         # Host pin is honoured.
-        self.call('worker-2', 'POST', '/v1/worker/register', {'capabilities': ['ssh:coordinator:root']})
+        self.call('worker-2', 'POST', '/v1/worker/register', {'facts': ['ssh:coordinator:root']})
         pin, _ = self.assign(requirements=['ssh:coordinator:root', 'worker:worker-2'])
         self.assertEqual(self.denied('worker-2', self.claim('worker-2'))[1]['assignment_state'], 'failed')
         # No eligible substitute (worker-1 lacks the capability).
-        self.call('worker-1', 'POST', '/v1/worker/register', {'capabilities': ['os:linux']})
+        self.sql("DELETE FROM hub.worker_grants WHERE worker_key='worker-1' AND label='ssh:coordinator:root'")
+        self.addCleanup(self.sql, "INSERT INTO hub.worker_grants VALUES ('worker-1', 'ssh:coordinator:root')")
         self.assign(requirements=['ssh:coordinator:root'])
         self.assertEqual(self.denied('worker-2', self.claim('worker-2'))[1]['assignment_state'], 'failed')
 
@@ -833,7 +902,7 @@ class WorkerProtocolTests(unittest.TestCase):
 
     def dev_worker(self, tmp, clone, fake_run):
         api = worker_client.Api(self.base, self.tokens['worker-1'], allow_http=True)
-        return worker_client.Worker(api, Path(tmp) / 'state', Path(tmp) / 'work', ['repo:ai-ops-hub'], ['claude'],
+        return worker_client.Worker(api, Path(tmp) / 'state', Path(tmp) / 'work', ['claude'],
                                     heartbeat_seconds=1, preflight=lambda provider: None, run=fake_run,
                                     repo=clone, push=True)
 
@@ -909,7 +978,6 @@ class WorkerProtocolTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             origin, clone = self.git_origin(tmp)
             worker = self.dev_worker(tmp, clone, fake_claude)
-            worker.capabilities.append('cli:claude')
             hub = acceptance.Hub(self.base, self.tokens['hq'], allow_http=True)
             ls_remote = lambda branch: subprocess.run(['git', 'rev-parse', branch], cwd=origin,
                                                       capture_output=True, text=True).stdout.strip()
@@ -1158,8 +1226,10 @@ class WorkerProtocolTests(unittest.TestCase):
     def test_recovery_corrects_placement_and_only_the_selected_worker_can_claim(self):
         # Both workers can reach the remote host. Selecting a worker is a separate dispatch constraint.
         for worker in ('worker-1', 'worker-2'):
+            for label in ('repo:ai-ops-hub', 'ssh:fixture:root'):
+                self.grant(worker, label)
             self.assertEqual(self.call(worker, 'POST', '/v1/worker/register',
-                                       {'capabilities': ['repo:ai-ops-hub', 'git-worktree', 'ssh:fixture:root']})[0], 200)
+                                       {'facts': ['repo:ai-ops-hub', 'git-worktree', 'ssh:fixture:root']})[0], 200)
         gid, asana = uuid.uuid4().hex[:10], FakeAsana()
         asana.add(gid, 'Complete remaining readback', 'Verify recorded proof.\nHQ-Integrate: off')
         asana.owner_move(gid, 'Ready')

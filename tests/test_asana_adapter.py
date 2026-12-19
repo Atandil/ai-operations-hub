@@ -1335,9 +1335,9 @@ class CapabilityRequirementTests(unittest.TestCase):
 
     def test_hq_requires_routes_and_invalid_labels_park_in_planning(self):
         original = list(self.adapter.defaults['requirements'])
-        self.assertEqual(self.authorize('HQ-Requires: github-api, ssh:boiler:u1 api:github')['requirements'],
-                         original + ['api:github', 'ssh:boiler:u1'])
-        for value in ('', ',', 'Asana', 'root', 'api:madeup'):
+        self.assertEqual(self.authorize('HQ-Requires: ssh:boiler:u1 api:github')['requirements'],
+                         original + ['ssh:boiler:u1', 'api:github'])
+        for value in ('', ',', 'Asana', 'github-api', 'root', 'api:madeup'):
             self.asana.move.reset_mock()
             self.assertIsNone(self.authorize('HQ-Requires: ' + value))
             self.asana.move.assert_called_once_with('t', 'pl')
@@ -1484,9 +1484,8 @@ class SyncBoundaryTests(unittest.TestCase):
 
         def fleet(*codes, main=None):
             def w(i, code):
-                labels = ['deploy:hub-worker', f'health:v1:ts:{int(time.time())}'] + ([f'health:v1:code:{code}'] if code else []) \
-                    + ([f'health:v1:main:{main}'] if main else [])
-                return {'worker_key': f'w{i}', 'capabilities': labels}
+                health = {'v': 1, 'ts': str(int(time.time())), **({'code': code} if code else {}), **({'main': main} if main else {})}
+                return {'worker_key': f'w{i}', 'capabilities': ['deploy:hub-worker'], 'health': health}
             return [w(i, c) for i, c in enumerate(codes)] + [{'worker_key': 'other', 'capabilities': ['repo:x']}]
         new, old = self.SHA[:12], 'd' * 12
         for workers in ([], fleet(new, None), fleet(new, old), fleet(old, new)):  # missing, silent, stale: wait, no new attempt
@@ -1499,14 +1498,13 @@ class SyncBoundaryTests(unittest.TestCase):
     def test_stale_registration_or_malformed_receipt_holds_and_revision_label_proves_convergence(self):
         conv = self.merged(deployments=[{'name': 'hub-worker', 'deployed': False, 'converging': True}])
         now = int(time.time())
-        fleet = lambda ts, labels: [{'worker_key': 'w', 'capabilities': ['deploy:hub-worker', f'health:v1:ts:{ts}', *labels]}]
-        code = f'health:v1:code:{self.SHA[:12]}'
-        for workers in (fleet(now - 3600, [code]), fleet(now, [])):  # stale ts, no revision: cannot prove convergence
+        fleet = lambda ts, health: [{'worker_key': 'w', 'capabilities': ['deploy:hub-worker'], 'health': {'v': 1, 'ts': str(ts), **health}}]
+        code = {'code': self.SHA[:12]}
+        for workers in (fleet(now - 3600, code), fleet(now, {})):  # stale ts, no revision: cannot prove convergence
             a, asana = self.run_sync('Done.' + self.ok, conv, workers=workers)
             asana.complete.assert_not_called()
-        revision = [f'health:v1:revision:{now}.{self.SHA}']  # one compact label carries timestamp and revision
         a, asana = self.run_sync('Done.' + self.ok, conv, workers=[
-            {'worker_key': 'w', 'capabilities': ['deploy:hub-worker', *revision]}])
+            {'worker_key': 'w', 'capabilities': ['deploy:hub-worker'], 'health': {'v': 1, 'revision': f'{now}.{self.SHA}'}}])  # one entry carries timestamp and revision
         asana.complete.assert_called_once()
         _, asana = self.run_sync('Done.' + self.ok, {'deployments': 'x', 'integrated': True})  # malformed: hold, never close
         asana.complete.assert_not_called()

@@ -5,7 +5,7 @@ import time
 from pathlib import Path
 
 from .. import registry
-from ..worker_health import parse_labels
+from ..worker_health import of as worker_health_of
 from ..worker_outcome import BARE_DELIVERY, NO_INTEGRATION_ERROR, parse_delivery, parse_outcome, requested_delivery
 from .common import AdapterError, INTEGRATION_REQUIREMENTS
 
@@ -106,7 +106,7 @@ class CompletionMixin:
                     return True  # A missing or unreadable marker cannot prove convergence.
             if 'hub-worker' not in names:
                 return False
-            rows = [parse_labels(w.get('capabilities')) for w in self.registered_workers()
+            rows = [worker_health_of(w) for w in self.registered_workers()
                     if 'deploy:hub-worker' in (w.get('capabilities') or [])]
             return not rows or any(
                 not row.get('code') or row['code'] not in (main[:12], row.get('main'))
@@ -175,7 +175,7 @@ class CompletionMixin:
         if isinstance(needs, str) and needs.strip():
             needs = [needs]  # a single label string equals a one-element list; same validation follows
         workers = self.registered_workers()
-        normalized = [registry.canonical_capability(n.strip()) for n in needs if isinstance(n, str)] if isinstance(needs, list) else []
+        normalized = [n.strip() for n in needs if isinstance(n, str)] if isinstance(needs, list) else []
         if not isinstance(needs, list) or len(needs) != len(normalized) or len(needs) > 8 or any(
                 not self.routable_label(n, workers) for n in normalized):
             return {'stop': f'malformed or unregistered needs {json.dumps(needs)[:200]} in HQ-Outcome',

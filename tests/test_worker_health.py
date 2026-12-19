@@ -34,5 +34,13 @@ class HealthLabelTests(unittest.TestCase):
         self.assertNotIn('code', H.parse_labels(['health:v1:revision:1000.nothex']))
 
 
+class HealthObjectTests(unittest.TestCase):
+    def test_object_gives_values_and_derived_code(self):
+        health = {'v': 1, **H.parse_labels(['health:v1:revision:1766000000.' + 'a' * 40, 'health:v1:disk_free_gb:12.5'])}
+        values = H.of({'health': health})
+        self.assertEqual((values['code'], values['disk_free_gb']), ('a' * 12, '12.5'))
+        self.assertEqual(H.of({'health': None}), {})
+
+
 if __name__ == '__main__':
     unittest.main()

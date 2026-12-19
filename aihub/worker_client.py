@@ -7,10 +7,10 @@ and the coordinator marks the lease unknown until it is explicitly reconciled.
 """
 import base64
 import datetime
-import getpass
 import hashlib
 import json
 import os
+import platform
 from pathlib import Path
 import re
 import shutil
@@ -60,35 +60,6 @@ def ssh_denial(label, timeout=15):
     return False
 
 
-def ssh_config_labels(path=None, user=None):
-    """`ssh:<alias>:<user>` routing hints from the host's own ssh config (concrete Host aliases only).
-
-    A config entry is a hint, not proof of connectivity; the agent's real operation is the preflight.
-    """
-    path = Path(path) if path else Path.home() / '.ssh' / 'config'
-    user = user or getpass.getuser()
-    labels, hosts = set(), []
-    try:
-        lines = path.read_text().splitlines()
-    except OSError:
-        return []
-    def emit():
-        labels.update(f'ssh:{h}:{u}' for h in hosts for u in [owner or user] if SSH_LABEL.match(f'ssh:{h}:{u}'))
-    owner = None
-    for line in lines:
-        parts = line.split('#')[0].split(None, 1)
-        if len(parts) < 2:
-            continue
-        key, value = parts[0].lower(), parts[1].strip().strip('"').rstrip()
-        if key == 'host':
-            emit()
-            hosts, owner = [h for h in value.lower().split() if not re.search(r'[*?!]', h)], None
-        elif key == 'user' and hosts and owner is None:
-            owner = value
-    emit()
-    return sorted(labels)
-
-
 class Api:
     def __init__(self, base_url, token, timeout=30, allow_http=False):
         if not (base_url.startswith('https://') or allow_http):
@@ -115,18 +86,17 @@ class Api:
 
 
 class Worker(DeliveryMixin):
-    def __init__(self, api, state_dir, workdir, capabilities, providers, *, heartbeat_seconds=30,
+    def __init__(self, api, state_dir, workdir, providers, *, heartbeat_seconds=30,
                  lease_seconds=120, preflight=None, access_denied=None, run=None, repo=None, push=False, git_ssh_key=None, agent_shell=False,
-                 deploy_hooks=None, web=True, github_token_file=None, openrouter_key_file=None, ssh_hints=False):
+                 deploy_hooks=None, web=True, github_token_file=None, openrouter_key_file=None):
         self.api, self.state, self.workdir = api, Path(state_dir), Path(workdir)
         # Development tasks: each attempt gets a fresh worktree of `repo` on origin/main.
         # The worker process (never the agent) commits and pushes a task branch.
         self.repo, self.push, self.git_ssh_key = (Path(repo) if repo else None), push, git_ssh_key
-        self.capabilities, self.providers = list(capabilities), list(providers)
+        self.providers = list(providers)
         self.heartbeat_seconds, self.lease_seconds = heartbeat_seconds, lease_seconds
         self.fence = None  # (attempt, token) + local flags of the attempt being delivered; see DeliveryMixin.authorization_lost
         self.agent_shell, self.web = agent_shell, web  # web: default-on search/fetch; a brief opts out with HQ-Web: off
-        self.ssh_hints = ssh_hints  # opt-in: advertising ~/.ssh/config host aliases tells the coordinator about your network
         self.registry = registry.load()
         self.deploy_hooks = dict(deploy_hooks or {})  # name -> executable chosen by the operator, never the brief
         self.github_token_file = Path(github_token_file) if github_token_file else None  # read-only PAT (api:github)
@@ -186,8 +156,8 @@ class Worker(DeliveryMixin):
         return self._secret(self.openrouter_key_file)
 
     def detected_capabilities(self):
-        """Declared labels plus observed CLI binaries; never claims what it cannot see."""
-        labels = list(self.capabilities)
+        """What this host observes (facts and grant-class evidence). Permissions come from the coordinator's grants, never from here."""
+        labels = [f'os:{platform.system().lower()}']
         if self.github_token():
             labels.append('api:github')
         if self.openrouter_key():
@@ -207,16 +177,17 @@ class Worker(DeliveryMixin):
         if self.web:
             labels += ['web:search', 'web:fetch']
         labels += [f'deploy:{name}' for name in self.deploy_hooks]
-        if self.ssh_hints:
-            labels += ssh_config_labels()  # configured targets as routing hints; no probe gate
         # Registry executors: script runtime is always present; AI executors mirror the configured providers.
         labels += ['executor:python', *(f'executor:{p}' for p in self.providers)]
-        labels = registry.advertised_capabilities(labels)
         labels.append(f'runtime:python:{sys.version_info.major}.{sys.version_info.minor}')
         # Versioned PHP executables are observed facilities, not operator-granted permissions.
         labels += [f'runtime:php:{v}' for v in ('8.2', '8.3', '8.4', '8.5') if shutil.which(f'php{v}')]
         labels += [f'job:{name}' for name in registry.offered_jobs(self.registry, labels)]
-        return registry.advertised_capabilities(labels)
+        return sorted(set(labels))
+
+    def denied_capabilities(self):
+        """Grants this host conclusively cannot use; the coordinator withdraws them. None until a probe is configured."""
+        return []
 
     def health_labels(self):
         """Running revision and last-seen main for convergence evidence; best effort, never blocks registration."""
@@ -232,13 +203,23 @@ class Worker(DeliveryMixin):
         except Exception:
             return []
 
+    def health(self):
+        """Health measurements as a versioned object (docs/CONFIGURATION.md); best effort, never blocks registration."""
+        values = worker_health.parse_labels(self.health_labels())
+        return {'v': 1, **values} if values else None
+
     def register(self):
-        capabilities = self.detected_capabilities()
-        capabilities = capabilities + self.health_labels()[:max(0, 50 - len(capabilities))]  # API accepts 50 labels
-        status, body = self.api.post('/v1/worker/register',
-                                     {'capabilities': capabilities, 'providers': self.provider_states()})
+        """Facts, denied probes and health as separate fields; health can never reject the registration."""
+        payload = {'facts': self.detected_capabilities(), 'denied': self.denied_capabilities(),
+                   'providers': self.provider_states()}
+        health = self.health()
+        if health:
+            payload['health'] = health
+        status, body = self.api.post('/v1/worker/register', payload)
         if status != 200:
             raise dispatch.Error(f'Registration failed: {status} {body}')
+        if isinstance(body, dict) and (body.get('ungranted') or body.get('health_rejected')):
+            print(json.dumps({'register_notice': {k: body.get(k) for k in ('ungranted', 'health_rejected')}}), file=sys.stderr)
         return body
 
     def recover(self):
@@ -305,12 +286,20 @@ class Worker(DeliveryMixin):
             return 'coordinator_unreachable'
         if any((self.state / 'pending').glob('*.json')):
             return 'delivery_pending'
-        self.register()
+        # Registration failure must never block convergence: a rejected payload would otherwise stop every rollout.
+        registered = True
+        try:
+            self.register()
+        except (dispatch.Error, TransportError) as exc:
+            registered = False
+            print(json.dumps({'register_failed': str(exc)[-500:]}), file=sys.stderr)
         # Preserve a persisted claim after transport loss. Converge between jobs, even when the queue is full,
         # and reload the process after replacing its own checkout.
         if not (self.state / 'claim.json').exists():
             if self.converge().get('hub-worker', {}).get('deployed'):
                 return 'worker_updated'
+        if not registered:
+            return 'register_failed'
         status, claim = self._claim()
         if status != 200 or not claim or not claim.get('assignment'):
             return 'idle' if status == 200 else f'claim_failed:{status}'
@@ -654,7 +643,6 @@ def main(argv=None):
     parser.add_argument('--token-file', required=True, help='0600 file holding this worker token.')
     parser.add_argument('--state', required=True, help='Durable spool directory.')
     parser.add_argument('--workdir', required=True, help='Directory for attempt workspaces.')
-    parser.add_argument('--capability', action='append', default=[])
     parser.add_argument('--provider', action='append', choices=dispatch.PROVIDERS, required=True)
     parser.add_argument('--repo', help='Local clone used to create one worktree per attempt.')
     parser.add_argument('--push', action='store_true', help='Push task branches from the worker process (main only for briefs with HQ-Integrate).')
@@ -669,19 +657,16 @@ def main(argv=None):
     parser.add_argument('--github-token-file', help='0600 file with a read-only GitHub token; offers api:github and GH_TOKEN to agents.')
     parser.add_argument('--openrouter-key-file',
                         help='0600 file with a credit-capped OpenRouter key; offers api:openrouter and OPENROUTER_API_KEY to agents.')
-    parser.add_argument('--advertise-ssh-config', action='store_true',
-                        help='Advertise ssh:<alias>:<user> routing hints from ~/.ssh/config (off by default: it discloses host aliases).')
     parser.add_argument('--allow-loopback-http', action='store_true',
                         help='Accept a plain http:// URL for 127.0.0.1/localhost only (local evaluation); any other host must use HTTPS.')
     parser.add_argument('--check', action='store_true', help='Print local readiness JSON and exit; no network.')
     args = parser.parse_args(argv)
     token = '' if args.check else Path(args.token_file).read_text().strip()
     loopback = args.allow_loopback_http and urllib.parse.urlparse(args.url).hostname in ('127.0.0.1', 'localhost', '::1')
-    worker = Worker(Api(args.url, token or 'unused', allow_http=loopback), args.state, args.workdir, args.capability, args.provider,
+    worker = Worker(Api(args.url, token or 'unused', allow_http=loopback), args.state, args.workdir, args.provider,
                     repo=args.repo, push=args.push, git_ssh_key=args.git_ssh_key, agent_shell=args.agent_shell, web=not args.no_web,
                     deploy_hooks=dict(item.partition('=')[::2] for item in args.deploy_hook),
-                    github_token_file=args.github_token_file, openrouter_key_file=args.openrouter_key_file,
-                    ssh_hints=args.advertise_ssh_config)
+                    github_token_file=args.github_token_file, openrouter_key_file=args.openrouter_key_file)
     worker.pre_integration_check = args.pre_integration_check
     print(json.dumps(check(worker), indent=2) if args.check else worker.run_once())
 

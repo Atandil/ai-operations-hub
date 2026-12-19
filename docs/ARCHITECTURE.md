@@ -26,7 +26,7 @@ Dotted links show integrations in the broader installation, with the worker rout
 | --- | --- | --- |
 | Adapter | `aihub/asana_adapter.py`, `aihub/asana/` | Polls one Asana project. Turns an observed *move into Ready* into one immutable assignment, moves tasks to Running / Review / Done / Failed from verified evidence, posts one marked comment per event. Stdlib only; holds the Asana token. |
 | Coordinator | `api/` (PHP 8.4), `database/` (PostgreSQL 16) | Stores tasks, assignments, attempts, leases, progress events, reports and artefacts. Role-separated bearer tokens (HQ token for the adapter and operator, one token per worker). Runs as a non-owner database role. |
-| Worker | `aihub/worker_client.py`, `worker_delivery.py`, `dispatch.py` | Outbound-only. Registers capabilities, claims one assignment, runs one agent CLI in a fresh Git worktree, spools the result durably, then delivers it. |
+| Worker | `aihub/worker_client.py`, `worker_delivery.py`, `dispatch.py` | Outbound-only. Registers facts, health and provider state, claims one assignment, runs one agent CLI in a fresh Git worktree, spools the result durably, then delivers it. |
 | Scheduler | `aihub/scheduler*.py` | Optional cadence engine: owner-approved definitions in an Asana *Scheduler* section create bounded work through the same Ready path. SQLite ledger for occurrences. |
 | Recovery Advisor | `aihub/asana/advisor.py`, `repair.py` | Optional, off by default. One bounded model call per Ready lineage and distinct error may propose a recovery attempt or a metadata repair before a task is parked; advice is untrusted and validated. |
 
@@ -44,7 +44,7 @@ Recovery Advisor uses a distinct model relay: the operational installation prefe
    polling twice or restarting yields the same assignment. Directives such as `HQ-Agent`, `HQ-Worker`,
    `HQ-Requires`, `HQ-Access`, `HQ-Approval` and `HQ-Not-Before` are validated; invalid input parks the task with
    one explanatory comment instead of guessing.
-3. A worker registers its observed capabilities and provider login state, then **claims**. A claim creates the
+3. A worker registers its observed facts, health and provider login state, then **claims**; its effective capabilities are the owner's grants (`config/worker-grants.json`, synced from Git into `hub.worker_grants`) plus those facts, computed on demand, so a grant edit applies without re-registration. Registration payloads are limited by body size (64 KiB) and the label pattern, and a bad label is named in the error. A claim creates the
    attempt, a lease and a fencing token. A lost claim response replays the same lease.
 4. The worker checks out a worktree of the example/target repository, runs the agent, spools `report.md`,
    `changes.patch`, `output.log`, `result.json` (with metrics) locally, then uploads them with digests.

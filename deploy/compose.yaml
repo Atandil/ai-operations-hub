@@ -23,7 +23,7 @@ services:
     build: { context: .., dockerfile: deploy/Dockerfile }
     command: ["sh", "-c", "HUB_DB_ADMIN_PASSWORD=$$(cat /run/secrets/db_admin_password) php deploy/init.php"]
     user: "${HUB_UID:-1000}:${HUB_GID:-1000}"
-    environment: { HUB_DB_HOST: db, HUB_DB_NAME: hub, HUB_DB_ADMIN_USER: hub_admin, HUB_SECRETS_DIR: /secrets, HUB_WORKERS: "${HUB_WORKERS:-worker-1}" }
+    environment: { HUB_DB_HOST: db, HUB_DB_NAME: hub, HUB_DB_ADMIN_USER: hub_admin, HUB_SECRETS_DIR: /secrets, HUB_WORKER_GRANTS: /secrets/worker-grants.json, HUB_WORKERS: "${HUB_WORKERS:-worker-1}" }
     secrets: [db_admin_password]
     volumes: ["${HUB_SECRETS_HOST_DIR:-../data/secrets}:/secrets"]
     depends_on: { db: { condition: service_healthy } }

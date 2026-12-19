@@ -12,7 +12,7 @@ class RequiredArtifactsTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             brief = 'HQ-Required-File: ' + json.dumps({'path':'required.txt','sha256':hashlib.sha256(b'OK\n').hexdigest()})
             api = SimpleNamespace(base_url='https://worker.invalid', token='test')
-            worker = Worker(api, Path(tmp)/'state', tmp, [], ['codex'], preflight=lambda p:None,
+            worker = Worker(api, Path(tmp)/'state', tmp, ['codex'], preflight=lambda p:None,
                             run=lambda *a, **kw:(0, 'Tools failed: ENOENT', '', False))
             result = worker.execute({'assignment':{'access':'workspace-write','task_id':26,'id':17,
                 'brief':brief,'timeout_seconds':5},'provider':'codex','attempt_id':20,'fencing_token':'test'})

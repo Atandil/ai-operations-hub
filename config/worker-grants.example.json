@@ -1,0 +1,13 @@
+{
+  "_comment": "Example only. Copy to config/worker-grants.json (instance configuration, never committed to the public core). A dedicated client Hub generates it from client.yaml via the installer.",
+  "workers": {
+    "worker-a": {
+      "grants": [
+        "api:github",
+        "git:push",
+        "ssh:build-host:deploy",
+        "sudo:build-host:root:apt"
+      ]
+    }
+  }
+}

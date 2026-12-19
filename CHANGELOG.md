@@ -2,6 +2,26 @@
 
 Dates are the publication date (UTC). The public edition is a portable subset of the creator's private installation; each entry lists only what was ported, tested here and is safe to publish. Client integrations, private hosts, credentials, internal records and operational notification code are never included.
 
+## 2026-12-19
+
+Ports the worker capability model from the original installation and removes the old self-declared capability list, including its 50-label limit.
+
+### Changes and benefits
+
+- **Server-side grants.** What a worker may do (`api:*`, `ssh:*`, `sudo:*`, `repo:*`, `git:*`, `web:*`, `deploy:*`, any other label) is declared by the owner in `config/worker-grants.json` (see the placeholder `config/worker-grants.example.json`), synced idempotently into `hub.worker_grants` by `api/bin/sync-worker-grants.php` (run by `deploy/init.php`). A worker can no longer grant itself a permission; a grant edit takes effect without re-registration. Worker-observed evidence (token, push key, deploy hook, web access) must also be reported for those grants to count.
+- **Facts, denied probes and health are separate fields** of the registration (`facts`, `denied`, `health`). Health is a small object stored on its own, never competes with capability labels, and an invalid one is dropped and reported (`health_rejected`) instead of failing the registration.
+- **Clear register errors.** A rejected registration names the reason (`not_a_list`, `too_many`, `bad_label` with the index and the offending label). The label-count ceiling is replaced by the 64 KiB body limit plus the label pattern.
+- **Convergence is independent of registration.** A failed registration is logged and the worker still converges between jobs; it then does not claim.
+- **Removed:** the capability alias map and the `--capability` / `--advertise-ssh-config` options, the stored `capabilities` list and schema marker.
+
+### Compatibility
+
+- New migrations `007`, `008`, `009` (same numbers as the original installation). A fresh install starts with the new model; there is no conversion step and no legacy handling. Workers must be updated together with the coordinator (`capabilities` registration payloads are rejected).
+
+### Limitations
+
+- Verified offline with the public test suite (including a clean-database `deploy/init.php` run) and a fresh-clone privacy gate. The original installation's service probes for denied routes are not ported; `denied` is accepted by the API and sent empty.
+
 ## 2026-12-15
 
 Ports two fixes made in the original installation since the previous refresh and refreshes the usage evidence.

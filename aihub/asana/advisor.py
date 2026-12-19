@@ -588,7 +588,7 @@ class AdvisorMixin:
         """Resolve a structured placement or a legacy capability hint to one authorised worker."""
         base = AdvisorMixin.route_requirements(old)
         chosen = advice.get('route_id')
-        hint = registry.canonical_capability((advice.get('capability_needed') or '').strip())
+        hint = (advice.get('capability_needed') or '').strip()
         pins = [r for r in base if r.startswith('worker:')]
         # A worker already used stays eligible only for a genuinely different method: a capability the previous
         # route did not require and that the worker actually advertises. An identical retry never is.

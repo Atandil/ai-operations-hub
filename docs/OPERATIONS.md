@@ -30,9 +30,9 @@ integrated main. No AI call or polling task is involved:
 - **Bounded wait.** If a target has not converged `convergence_timeout_seconds` (default 21600, six hours) after the integration receipt reached the Coordinator, the task fails with a one-line reason instead of waiting for ever.
 - **Post-session handling.** An incomplete run whose only pending items are deployment steps the receipts cover is closed as a success once the target has converged; any other pending item, owner action or unknown effect keeps it incomplete.
 
-Workers add the small `health:v1:` labels (`revision`, `ts`, `running`, `code` or `codefiles`, `main`) at registration; they
-contain measurements only, never paths, logs or secrets. The compact `revision` label is placed first so it survives when
-the capability list is nearly full. Workers converge between jobs (even with a full queue) and exit after replacing their
+Workers send a small `health` object (`revision`, `ts`, `running`, `code` or `codefiles`, `main`) at registration, separate
+from the facts; it contains measurements only, never paths, logs or secrets, and an invalid object is dropped and reported
+(`health_rejected`) instead of failing the registration. A registration error never stops convergence. Workers converge between jobs (even with a full queue) and exit after replacing their
 own checkout so the next timer run loads the new code. If a target never converges, inspect that worker and its deploy
 hook; the Hub does not restart anything.
 

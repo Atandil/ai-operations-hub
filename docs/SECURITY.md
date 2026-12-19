@@ -15,7 +15,7 @@ a multi-tenant or hostile-agent sandbox.
 | Worker | No inbound port. Fencing token on heartbeat, upload and delivery; self-fencing kills the agent when the lease is lost. Agent environment is filtered. Bash for the agent is off unless `--agent-shell`. |
 | Delivery | Performed by the worker process, not the agent; the branch is read back; pushes only from the configured clone with a repository-scoped deploy key. Deploy hooks exist only if the operator installs them by name. |
 | Stop | The owner can revoke a Ready authorisation at any time (`--stop` or a move to Planning); the coordinator then refuses new assignments for the task until the stopping attempt ends, and the worker skips delivery. |
-| Disclosure | The worker advertises observed capabilities only; SSH config aliases are advertised only with `--advertise-ssh-config`. |
+| Disclosure | The worker reports host facts only (OS, CLIs, runtimes, evidence of tokens it holds); it never declares its own permissions, and SSH config aliases are not advertised. |
 
 The adapter reads the current description but cannot attribute individual description edits to a user. Restrict task editing to the trusted owner; only comments by the configured owner are accepted as amendments. The adapter excludes marked automation and worker reports.
 

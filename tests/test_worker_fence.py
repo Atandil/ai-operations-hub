@@ -21,7 +21,7 @@ class FakeApi:
 
 class FenceTest(unittest.TestCase):
     def worker(self, tmp, api, run):
-        return worker_client.Worker(api, tmp + '/state', tmp, [], ['codex'], heartbeat_seconds=0.05,
+        return worker_client.Worker(api, tmp + '/state', tmp, ['codex'], heartbeat_seconds=0.05,
                                     lease_seconds=0.2, preflight=lambda p: None, run=run)
 
     def test_silent_lease_expiry_kills_agent_and_blocks_delivery(self):

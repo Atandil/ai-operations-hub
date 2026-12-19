@@ -32,29 +32,17 @@ class RegistryTests(unittest.TestCase):
         self.assertEqual(json.loads(result.stdout), expected)
         self.assertEqual([registry.capability_satisfied(*case) for case in cases], expected)
 
-    def test_typed_requirements_and_legacy_fallback_do_not_invent_access(self):
-        for old, new in (('github-api', 'api:github'), ('github-api', 'api:github'),
-                         ('github-api', 'api:github')):
-            for label in (old, new):
-                advertised = registry.advertised_capabilities([label])
-                self.assertIn(old, advertised)
-                self.assertIn(new, advertised)
-                self.assertNotIn('jira:write', advertised)
-        self.assertNotIn('api:github', registry.advertised_capabilities(['os:linux']))
-        self.assertNotIn('sudo:host-a:alex', registry.advertised_capabilities(['ssh:host-a:alex']))
-        scoped = registry.advertised_capabilities(['sudo:worker-1:root:apt'])
-        self.assertNotIn('sudo:worker-1:root', scoped)
-
-    def test_worker_respects_explicit_sudo_configuration_without_hidden_rewriting(self):
-        worker = self.worker()
-        worker.capabilities = ['sudo:worker-1:root', 'github-api']
-        labels = worker.detected_capabilities()
-        self.assertIn('sudo:worker-1:root', labels)
-        self.assertNotIn('sudo:worker-1:root:hq-root', labels)
-        self.assertIn('api:github', labels)
-        self.assertIn('github-api', labels)
-        self.assertTrue(registry.capability_satisfied('sudo:worker-1:root:apt', labels))
+    def test_sudo_scope_is_covered_by_full_sudo_only(self):
+        self.assertTrue(registry.capability_satisfied('sudo:worker-1:root:apt', ['sudo:worker-1:root']))
         self.assertFalse(registry.capability_satisfied('sudo:worker-1:root', ['sudo:worker-1:root:apt']))
+        self.assertFalse(registry.capability_satisfied('github-api', ['api:github']))
+        self.assertFalse(registry.capability_satisfied('api:github', ['os:linux']))
+
+    def test_worker_reports_observations_only_and_derives_jobs_from_them(self):
+        worker = self.worker()
+        labels = worker.detected_capabilities()
+        self.assertIn('os:linux', labels)
+        self.assertNotIn('sudo:worker-1:root', labels)
         worker.registry['jobs']['selftest.echo']['requires'] = [
             f'runtime:python:{sys.version_info.major}.{sys.version_info.minor}']
         self.assertIn('job:selftest.echo', worker.detected_capabilities())
@@ -84,7 +72,7 @@ class RegistryTests(unittest.TestCase):
 
     def worker(self, run=None):
         with tempfile.TemporaryDirectory() as tmp:
-            return worker_client.Worker(Mock(), tmp, tmp, ['os:linux'], ['claude'], run=run)
+            return worker_client.Worker(Mock(), tmp, tmp, ['claude'], run=run)
 
     def claim_job(self, worker):
         assignment = {'id': 5, 'task_id': 6, 'brief': 'x\nHQ-Job: selftest.echo\n', 'access': 'workspace-write',
@@ -93,8 +81,8 @@ class RegistryTests(unittest.TestCase):
 
     def test_web_capabilities_are_default_and_hq_web_is_validated(self):
         with tempfile.TemporaryDirectory() as tmp:
-            on = worker_client.Worker(Mock(), tmp, tmp, ['os:linux'], ['claude']).detected_capabilities()
-            off = worker_client.Worker(Mock(), tmp, tmp, ['os:linux'], ['claude'], web=False).detected_capabilities()
+            on = worker_client.Worker(Mock(), tmp, tmp, ['claude']).detected_capabilities()
+            off = worker_client.Worker(Mock(), tmp, tmp, ['claude'], web=False).detected_capabilities()
         self.assertTrue({'web:search', 'web:fetch'} <= set(on))
         self.assertFalse({'web:search', 'web:fetch'} & set(off))
         self.route('HQ-Web: off')
@@ -105,7 +93,7 @@ class RegistryTests(unittest.TestCase):
     def test_github_token_file_offers_api_github_only_when_non_empty(self):
         with tempfile.TemporaryDirectory() as tmp:
             token = Path(tmp) / 'github-token'
-            caps = lambda path: worker_client.Worker(Mock(), tmp, tmp, ['os:linux'], ['claude'],
+            caps = lambda path: worker_client.Worker(Mock(), tmp, tmp, ['claude'],
                                                      github_token_file=path).detected_capabilities()
             self.assertNotIn('api:github', caps(None))
             self.assertNotIn('api:github', caps(token))  # missing file
@@ -117,7 +105,7 @@ class RegistryTests(unittest.TestCase):
     def test_openrouter_key_file_offers_api_openrouter_only_when_non_empty(self):
         with tempfile.TemporaryDirectory() as tmp:
             key = Path(tmp) / 'openrouter-key'
-            worker = lambda path: worker_client.Worker(Mock(), tmp, tmp, ['os:linux'], ['claude'], openrouter_key_file=path)
+            worker = lambda path: worker_client.Worker(Mock(), tmp, tmp, ['claude'], openrouter_key_file=path)
             self.assertNotIn('api:openrouter', worker(key).detected_capabilities())  # missing file
             key.write_text('\n')
             self.assertNotIn('api:openrouter', worker(key).detected_capabilities())  # empty placeholder

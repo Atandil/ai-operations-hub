@@ -17,38 +17,16 @@ COST_CLASSES = ('script', 'local', 'free', 'subscription', 'metered')
 JOB_LINE = re.compile(r'^HQ-Job:[ \t]*(\S+)[ \t]*$')
 NAME = re.compile(r'^[a-z0-9][a-z0-9._-]{0,63}$')
 INTEGRATION_REQUIREMENTS = ('api:asana', 'api:github', 'api:openrouter')
-CAPABILITY_ALIASES = {
-    'asana': 'api:asana', 'github-api': 'api:github',
-    **{f'{service}:{operation}': target for service, target in
-       (('asana', 'api:asana'), ('github', 'api:github'))
-       for operation in ('read', 'write')},
-}
 TYPED_REQUIREMENT = re.compile(
     r'^(?:ssh:[a-z0-9][a-z0-9._-]*:[a-z0-9][a-z0-9._-]*|'
     r'sudo:[a-z0-9][a-z0-9._-]*:[a-z0-9][a-z0-9._-]*(?::[a-z0-9][a-z0-9._-]*)?|'
     r'repo:[a-z0-9][a-z0-9._-]*|runtime:(?:python|php):[0-9]+\.[0-9]+)$')
 
 
-def canonical_capability(label):
-    """Route configured integrations; read/write are operations, never separate grants."""
-    name = label.lower()
-    return CAPABILITY_ALIASES.get(name, name)
-
-
-def advertised_capabilities(labels):
-    """Keep old immutable assignments claimable while publishing canonical facilities."""
-    canonical = {canonical_capability(label) for label in labels}
-    # Operation names are accepted on input only; never advertise them as permissions.
-    legacy = {old for old, new in CAPABILITY_ALIASES.items() if ':' not in old and new in canonical}
-    return sorted(canonical | legacy)
-
-
 def capability_satisfied(required, offered):
     """Full sudo covers a scope on that host/target; scopes never imply full sudo."""
-    required = canonical_capability(required)
-    have = {canonical_capability(label) for label in offered}
-    return required in have or (required.startswith('sudo:') and len(required.split(':')) == 4
-                               and required.rsplit(':', 1)[0] in have)
+    return required in offered or (required.startswith('sudo:') and len(required.split(':')) == 4
+                                   and required.rsplit(':', 1)[0] in offered)
 
 
 class RegistryError(ValueError):

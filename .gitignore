@@ -9,5 +9,6 @@ secrets/
 *.key
 config/people.json
 config/adapter.json
+config/worker-grants.json
 __pycache__/
 *.pyc
