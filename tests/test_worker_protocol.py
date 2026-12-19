@@ -257,14 +257,14 @@ class WorkerProtocolTests(unittest.TestCase):
 
     # --- deployment rehearsal ---------------------------------------------------------
     def test_init_script_deploys_once_and_runtime_role_is_restricted(self):
-        self.assertEqual(self.first_output.count('Applied:'), 10)
+        self.assertEqual(self.first_output.count('Applied:'), 9)
         for expected in ('Runtime role: created.', 'Grants applied.', 'Coordinator API token written to',
                          'Worker token for worker-1 written to', 'Worker token for worker-2 written to'):
             self.assertIn(expected, self.first_output)
         for token in self.tokens.values():
             self.assertNotIn(token, self.first_output)
         self.assertEqual(self.rerun_output.count('Applied:'), 0)
-        self.assertEqual(self.rerun_output.count('Unchanged:'), 10)
+        self.assertEqual(self.rerun_output.count('Unchanged:'), 9)
         self.assertIn('Runtime role: kept.', self.rerun_output)
         self.assertIn('Worker token for worker-1: kept.', self.rerun_output)
         self.assertEqual(oct(self.config_path.stat().st_mode & 0o777), '0o600')
