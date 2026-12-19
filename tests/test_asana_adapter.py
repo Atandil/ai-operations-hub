@@ -1337,7 +1337,7 @@ class CapabilityRequirementTests(unittest.TestCase):
         original = list(self.adapter.defaults['requirements'])
         self.assertEqual(self.authorize('HQ-Requires: ssh:boiler:u1 api:github')['requirements'],
                          original + ['ssh:boiler:u1', 'api:github'])
-        for value in ('', ',', 'Asana', 'github-api', 'root', 'api:madeup'):
+        for value in ('', ',', 'Asana', 'github-api', 'root', 'api:'):
             self.asana.move.reset_mock()
             self.assertIsNone(self.authorize('HQ-Requires: ' + value))
             self.asana.move.assert_called_once_with('t', 'pl')

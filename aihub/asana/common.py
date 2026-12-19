@@ -20,7 +20,6 @@ TASK_FIELDS = 'name,notes,permalink_url,start_at,start_on,completed,workspace.gi
 
 from ..directives import GATE_KEYS, ROUTING_KEYS, TRAILING_DIRECTIVE, directive_lines, note_directive  # noqa: F401 - re-exported
 # Integration labels only. Local-only execution needs coordinator-owned grants; ssh:* labels are routing hints.
-INTEGRATION_REQUIREMENTS = registry.INTEGRATION_REQUIREMENTS
 
 
 AGENTS = ('auto', 'claude', 'codex')

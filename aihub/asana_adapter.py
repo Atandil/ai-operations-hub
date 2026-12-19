@@ -40,7 +40,6 @@ from .asana.common import (AdapterError, ConfigError, parse_time, utc_now,  # no
                            TASK_FIELDS,
                            GATE_KEYS,
                            ROUTING_KEYS,
-                           INTEGRATION_REQUIREMENTS,
                            AGENTS,
                            ACCESS_LEVELS,
                            CONTINUATION,

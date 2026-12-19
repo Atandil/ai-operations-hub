@@ -5,7 +5,7 @@ import json
 import re
 
 from .. import registry
-from .common import (ACCESS_LEVELS, AGENTS, APPROVAL_ID, GATE_KEYS, INTEGRATION_REQUIREMENTS, ROUTING_KEYS,
+from .common import (ACCESS_LEVELS, AGENTS, APPROVAL_ID, GATE_KEYS, ROUTING_KEYS,
                      AdapterError, ConfigError, ZoneInfo, directive_lines, note_directive, parse_time)
 
 
@@ -144,10 +144,8 @@ class RoutingMixin:
             if required != required.lower():
                 raise ConfigError('HQ-Requires labels must be lowercase.')
             labels = required.replace(',', ' ').split()
-            if not labels or any(label not in INTEGRATION_REQUIREMENTS and not registry.TYPED_REQUIREMENT.fullmatch(label) for label in labels):
-                raise ConfigError('HQ-Requires must list supported integration labels: '
-                                  + ', '.join(INTEGRATION_REQUIREMENTS)
-                                  + ' or ssh:<host>:<account>, sudo:<host>:<target>[:<scope>], repo:<name>, '
+            if not labels or any(not registry.TYPED_REQUIREMENT.fullmatch(label) for label in labels):
+                raise ConfigError('HQ-Requires must list capability labels: api:<name>, ssh:<host>:<account>, sudo:<host>:<target>[:<scope>], repo:<name>, '
                                   'runtime:python|php:<major.minor> (lowercase).')
             requirements = list(dict.fromkeys(requirements + labels))
         # Trusted site metadata (adapter config `site_requirements`: {"host": "ssh:<host>:<account>"}) routes a task that

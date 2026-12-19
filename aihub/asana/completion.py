@@ -7,7 +7,7 @@ from pathlib import Path
 from .. import registry
 from ..worker_health import of as worker_health_of
 from ..worker_outcome import BARE_DELIVERY, NO_INTEGRATION_ERROR, parse_delivery, parse_outcome, requested_delivery
-from .common import AdapterError, INTEGRATION_REQUIREMENTS
+from .common import AdapterError
 
 
 SUCCESS = ('success', 'done')
@@ -191,7 +191,7 @@ class CompletionMixin:
     def routable_label(label, workers):
         if not label or label.startswith(('health:', 'worker:')):
             return False
-        return (label in INTEGRATION_REQUIREMENTS or bool(registry.TYPED_REQUIREMENT.fullmatch(label))
+        return (bool(registry.TYPED_REQUIREMENT.fullmatch(label))
                 or any(label in (w.get('capabilities') or []) for w in workers))
 
     def registered_workers(self):

@@ -16,9 +16,8 @@ STATUSES = ('complete', 'blocked', 'incomplete')
 COST_CLASSES = ('script', 'local', 'free', 'subscription', 'metered')
 JOB_LINE = re.compile(r'^HQ-Job:[ \t]*(\S+)[ \t]*$')
 NAME = re.compile(r'^[a-z0-9][a-z0-9._-]{0,63}$')
-INTEGRATION_REQUIREMENTS = ('api:asana', 'api:github', 'api:openrouter')
 TYPED_REQUIREMENT = re.compile(
-    r'^(?:ssh:[a-z0-9][a-z0-9._-]*:[a-z0-9][a-z0-9._-]*|'
+    r'^(?:api:[a-z0-9][a-z0-9._-]*|ssh:[a-z0-9][a-z0-9._-]*:[a-z0-9][a-z0-9._-]*|'
     r'sudo:[a-z0-9][a-z0-9._-]*:[a-z0-9][a-z0-9._-]*(?::[a-z0-9][a-z0-9._-]*)?|'
     r'repo:[a-z0-9][a-z0-9._-]*|runtime:(?:python|php):[0-9]+\.[0-9]+)$')
 

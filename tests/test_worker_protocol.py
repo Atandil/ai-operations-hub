@@ -902,9 +902,12 @@ class WorkerProtocolTests(unittest.TestCase):
 
     def dev_worker(self, tmp, clone, fake_run):
         api = worker_client.Api(self.base, self.tokens['worker-1'], allow_http=True)
-        return worker_client.Worker(api, Path(tmp) / 'state', Path(tmp) / 'work', ['claude'],
-                                    heartbeat_seconds=1, preflight=lambda provider: None, run=fake_run,
-                                    repo=clone, push=True)
+        worker = worker_client.Worker(api, Path(tmp) / 'state', Path(tmp) / 'work', ['claude'],
+                                      heartbeat_seconds=1, preflight=lambda provider: None, run=fake_run,
+                                      repo=clone, push=True)
+        detected = worker.detected_capabilities  # the test host has no claude binary: report the fact, as a real host would
+        worker.detected_capabilities = lambda: sorted({*detected(), 'cli:claude'})
+        return worker
 
     def artifact_text(self, assignment, name):
         art = next(a for a in self.get(assignment)['artifacts'] if a['name'] == name)
