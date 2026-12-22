@@ -178,7 +178,7 @@ class AmendMixin:
         replacement = self.amended_brief(old['brief'], delta)
         self.comment_once(task, stories, f'[hq-a{aid}:amended]',
                           f'Owner amendment before start: assignment {aid} is replaced by one with the current scope '
-                          '(same routing) unless it has started meanwhile.')
+                          '(routing is re-evaluated) unless it has started meanwhile.')
         if self.dry_run:
             return True
         status, reply = self.hub_call('POST', f'/v1/assignments/{aid}/cancel', {})

@@ -276,7 +276,7 @@ class AdvisorMixin:
             return
         journal = self.advisor_journal(cfg)
         for key, case in journal.cases().items():
-            if case.get('recovery_aid') == aid and not case.get('target'):
+            if str(case.get('recovery_aid')) == str(aid) and not case.get('target'):
                 journal.add(event='outcome', key=key, recovery_aid=aid, target=target,
                             owner_free=target == 'done', unsafe=state == 'unknown')
         self.advisor_milestone(cfg, journal)
@@ -289,7 +289,7 @@ class AdvisorMixin:
             return False
         for case in self.advisor_journal(cfg).cases().values():
             advice = case.get('advice') or {}
-            if case.get('aid') == aid and advice.get('blocker_kind') == 'owner_decision' and advice.get('owner_needed') \
+            if str(case.get('aid')) == str(aid) and advice.get('blocker_kind') == 'owner_decision' and advice.get('owner_needed') \
                     and (advice.get('exact_owner_prerequisite') or '').strip():
                 return True
         return False
@@ -339,10 +339,10 @@ class AdvisorMixin:
         if delta:
             key += ':s' + hashlib.sha256(view.get('current_scope', '').encode()).hexdigest()[:8]
         mine = history.get(key)
-        if mine and mine.get('recovery_aid') == aid:
+        if mine and str(mine.get('recovery_aid')) == str(aid):
             key += f':r{aid}'
             mine = history.get(key)
-        if mine and mine.get('aid') != aid:
+        if mine and str(mine.get('aid')) != str(aid):
             return [f'Recovery Advisor: already consulted for this error and scope (assignment {mine.get("aid")}); '
                     f'identical attempts are not repeated.'], False
         if not mine or 'decision' not in mine:

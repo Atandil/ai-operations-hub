@@ -2,6 +2,18 @@
 
 Dates are the publication date (UTC). The public edition is a portable subset of the creator's private installation; each entry lists only what was ported, tested here and is safe to publish. Client integrations, private hosts, credentials, internal records and operational notification code are never included.
 
+## 2026-12-22
+
+### Changes and benefits
+
+- **Recovery Advisor fix.** Assignment ids were compared as text against numbers, so recovery outcomes were never recorded and a failed recovery was not consulted again.
+- **Security notes corrected.** [Security](docs/SECURITY.md) now states which tokens an agent receives and what `--agent-shell` removes.
+- Amendment comment no longer claims unchanged routing.
+
+### Limitations
+
+- `aihub/opencode.py` and migration `010` are present, but the public worker and adapter do not offer OpenCode yet.
+
 ## 2026-12-19
 
 Ports the worker capability model from the original installation and removes the old self-declared capability list, including its 50-label limit.

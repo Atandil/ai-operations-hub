@@ -111,7 +111,7 @@ When the Recovery Advisor is disabled, absent or has no relay configured, the ad
 
 ## Data model
 
-Schema `hub` (migrations `001`–`006`, SHA-256 ledger in `public.hub_schema_migrations`; applied files must never
+Schema `hub` (migrations `001`–`010`, SHA-256 ledger in `public.hub_schema_migrations`; applied files must never
 be edited): `tasks`, `task_attempts`, `reports`, `assignments`, `assignment_attempts`, `artifacts`, `workers`,
 `worker_provider_status`, `worker_submissions`, `progress_events`. Asana remains the only task register; the
 database holds coordination and evidence, not a competing queue.

@@ -63,7 +63,8 @@ class AdvisorFixture(unittest.TestCase):
         self.adapter.attempt_artifacts = lambda a: ({}, {'report.md': (None, report.encode())})
         self.asana.move.reset_mock()
         with patch.object(advisor, 'ask', model or Mock(side_effect=AssertionError('no call expected'))):
-            self.adapter.sync('t', 'running', self.stories, {'id': aid, 'state': state})
+            # The coordinator returns assignment ids as strings.
+            self.adapter.sync('t', 'running', self.stories, {'id': str(aid), 'state': state})
 
     @staticmethod
     def report(error='rate limit', completed=(), effects='none', **more):
@@ -502,7 +503,7 @@ class AdvisorBoundaryTests(AdvisorFixture):
         self.assertIn('particle-ai/particle-1:free', digest)
         self.assertIn('Provider rate limit.', digest)
         self.assertIn('wait_and_retry', digest)
-        self.assertIn('real owner-free recovery', self.adapter.advisor_notes[101])
+        self.assertIn('real owner-free recovery', self.adapter.advisor_notes['101'])
         self.assertEqual(model.call_count, 1)  # no additional model call
 
     def test_unresolved_escalation_and_failed_recovery_are_not_called_recovered(self):
