@@ -39,7 +39,7 @@ Run one cycle: `python3 -m aihub.asana_adapter --config /etc/ai-ops-hub/adapter.
 `--dry-run` reads Asana and the coordinator and prints planned actions without writing. `--stop <task-gid|all|status>` is the owner emergency stop (a Planning section is needed to park the task; `status` only reports): it cancels active assignments and prints one summary. Without a `Failed` section, technical stops use Review. systemd templates are in
 `deploy/systemd/`.
 
-Task directives (one per line in the task notes): `HQ-Agent: auto|claude|codex`, `HQ-Agent-Strict`,
+Task directives (one per line in the task notes): `HQ-Agent: auto|claude|codex|opencode` (opencode must be listed in `defaults.providers`), `HQ-Complexity: simple`, `HQ-Model: <OpenRouter id>`, `HQ-Agent-Strict`,
 `HQ-Access: workspace-write|read-only`, `HQ-Worker: <id>`, `HQ-Requires: <label>`, `HQ-Integrate: main`,
 `HQ-Not-Before: <time>`, `HQ-Approval: <id> | <scope>`, `HQ-Web: off`. Unknown directives park the task.
 
@@ -75,6 +75,6 @@ copies or reads CLI credentials.
 
 ## Worker host prerequisites
 
-Linux (the validated worker platform), Python 3.12, Git, one of `claude` (Claude Code) or `codex` logged in with a subscription account.
+Linux (the validated worker platform), Python 3.12, Git, one of `claude` (Claude Code) or `codex` logged in with a subscription account, or the OpenCode CLI with an OpenRouter key ([Providers](PROVIDERS.md)).
 The worker refuses to start an attempt when the login is an API-key account, and strips API-key variables from
 the agent's environment, so a stray key cannot silently bill an API account.

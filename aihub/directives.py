@@ -6,7 +6,7 @@ import re
 
 GATE_KEYS = ('HQ-Depends-On', 'HQ-Not-Before', 'HQ-Approval')
 ROUTING_KEYS = ('HQ-Agent', 'HQ-Agent-Strict', 'HQ-Access', 'HQ-Live-Change', 'HQ-Requires', 'HQ-Executor', 'HQ-Job',
-                'HQ-Worker', 'HQ-Integrate', 'HQ-Deploy', 'HQ-Web')
+                'HQ-Worker', 'HQ-Integrate', 'HQ-Deploy', 'HQ-Web', 'HQ-Complexity', 'HQ-Model')
 # A gate/routing directive that ends a prose line after a full stop ("... on the branch. HQ-Worker: worker-1"), as Asana
 # and generated briefs often write it. Read only at line start it was silently ignored (assignment 192 ran off its pin).
 PEOPLE_KEYS = ('HQ-Author', 'HQ-Notify')  # aihub/people.py: requester and result recipient
@@ -25,7 +25,7 @@ def directive_lines(text):
 
 
 # Values the existing parsers read case-insensitively (`.lower()` in routing()); every other repeated value must match exactly.
-CASE_INSENSITIVE_KEYS = ('HQ-Agent', 'HQ-Agent-Strict', 'HQ-Access', 'HQ-Web', 'HQ-Executor', 'HQ-Job', 'HQ-Worker')
+CASE_INSENSITIVE_KEYS = ('HQ-Agent', 'HQ-Agent-Strict', 'HQ-Access', 'HQ-Web', 'HQ-Executor', 'HQ-Job', 'HQ-Worker', 'HQ-Complexity', 'HQ-Model')
 
 
 def note_directive(seen, collapsed, key, value, ident=None):

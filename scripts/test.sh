@@ -2,7 +2,7 @@
 # Test tiers. No argument: every module (the protocol tests need php with pdo_pgsql and PostgreSQL server binaries,
 # and skip themselves otherwise). With module names: only those, e.g. `scripts/test.sh dispatch registry`.
 cd "$(dirname "$0")/.." || exit 2
-MODULES="registry worker_health version dispatch scheduler asana_adapter asana_amendments required_artifacts recovery_advisor worker_fence git_delivery delivery_guard worker_protocol"
+MODULES="registry worker_health version dispatch scheduler asana_adapter asana_amendments required_artifacts recovery_advisor worker_fence opencode git_delivery delivery_guard worker_protocol"
 [ $# -gt 0 ] && MODULES="$*"
 status=0
 for name in $MODULES; do

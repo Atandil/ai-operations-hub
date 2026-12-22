@@ -9,10 +9,11 @@ Dates are the publication date (UTC). The public edition is a portable subset of
 - **Recovery Advisor fix.** Assignment ids were compared as text against numbers, so recovery outcomes were never recorded and a failed recovery was not consulted again.
 - **Security notes corrected.** [Security](docs/SECURITY.md) now states which tokens an agent receives and what `--agent-shell` removes.
 - Amendment comment no longer claims unchanged routing.
+- **OpenCode as an optional third agent** ([Providers](docs/PROVIDERS.md)): routing, worker and dispatch now use it. Requires migration `010`.
 
 ### Limitations
 
-- `aihub/opencode.py` and migration `010` are present, but the public worker and adapter do not offer OpenCode yet.
+- OpenCode is opt-in and covered by offline tests only; it has not been run from the public distribution.
 
 ## 2026-12-19
 

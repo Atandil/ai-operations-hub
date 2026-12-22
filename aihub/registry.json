@@ -3,7 +3,8 @@
     "worker-1": {
       "providers": [
         "claude",
-        "codex"
+        "codex",
+        "opencode"
       ],
       "os": "linux"
     },

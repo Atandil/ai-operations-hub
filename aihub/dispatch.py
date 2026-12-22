@@ -2,13 +2,16 @@
 import json
 import os
 import re
+import shutil
 import time
 import signal
 import subprocess
 
 from .directives import directive_lines
 
-PROVIDERS = ('codex', 'claude')
+from . import opencode
+
+PROVIDERS = ('codex', 'claude', 'opencode')
 # Variables that could make a CLI bill an API account instead of the subscription.
 API_ENV = ('ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'OPENAI_API_KEY', 'CODEX_API_KEY')
 # `claude auth status` authMethod values that bill the Claude subscription (verified on 2.1.310).
@@ -61,7 +64,7 @@ def brief_web(brief):
                    for line in directive_lines(brief))
 
 
-def command(provider, prompt, root, last_message, shell=False, web=False, extra_dirs=()):
+def command(provider, prompt, root, last_message, shell=False, web=False, extra_dirs=(), model=None):
     # Every task launches in normal execution (no plan mode, no read-only sandbox); the brief's scope, not the launch
     # mode, limits what may change, and the wrapper-owned delivery path enforces it. Trusted worker (`shell`, the Worker
     # unit): no agent sandbox or deny lists; the systemd unit hardening is the boundary.
@@ -81,7 +84,10 @@ def command(provider, prompt, root, last_message, shell=False, web=False, extra_
         if extra_dirs:
             args += ['--add-dir', *map(str, extra_dirs)]  # clones outside the attempt worktree
         return args
-    raise Error('Provider must be codex or claude.')
+    if provider == 'opencode':
+        # Non-interactive run in the attempt worktree; the config (permissions, no sharing) travels in the environment.
+        return ['opencode', 'run', '--format', 'json', '-m', f'openrouter/{model or opencode.DEFAULT_MODEL}', '--dir', str(root), prompt]
+    raise Error('Provider must be codex, claude or opencode.')
 
 
 def child_env():
@@ -109,6 +115,10 @@ def preflight(provider):
             subscription = False
         if not subscription:
             raise Error('Claude Code is not logged in with a claude.ai subscription account.')
+    elif provider == 'opencode':
+        # Key and budget are checked by the worker (it holds the key file); here only that the CLI exists.
+        if shutil.which('opencode') is None:
+            raise Error('OpenCode CLI is not installed.')
     elif 'ChatGPT' not in _capture(['codex', 'login', 'status']):
         raise Error('Codex CLI is not logged in with a ChatGPT subscription account.')
 
@@ -148,7 +158,12 @@ def parse_result(provider, exit_code, timed_out, stdout, output, last_message, *
     if timed_out:
         return 'failed', None, 'Timed out; process group killed.'
     summary, error = None, None
-    if provider == 'claude':
+    if provider == 'opencode':
+        summary, _, error = opencode.parse(stdout)
+        summary = summary or None
+        if not error and not summary and exit_code == 0:
+            error = 'OpenCode produced no final message.'
+    elif provider == 'claude':
         try:
             data = json.loads(stdout)
             summary = data['result']
@@ -171,6 +186,9 @@ def parse_result(provider, exit_code, timed_out, stdout, output, last_message, *
 def parse_usage(provider, stdout, output=''):
     """Best-effort token/cost metrics the CLI exposes; {} when it exposes none. Additive only."""
     usage = {}
+    if provider == 'opencode':
+        parsed = opencode.parse(stdout)[1]
+        return {key: value for key, value in parsed.items() if value}
     if provider == 'claude':
         try:
             data = json.loads(stdout)

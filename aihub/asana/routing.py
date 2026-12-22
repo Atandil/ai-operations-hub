@@ -4,7 +4,7 @@ import datetime as dt
 import json
 import re
 
-from .. import registry
+from .. import opencode, registry
 from .common import (ACCESS_LEVELS, AGENTS, APPROVAL_ID, GATE_KEYS, ROUTING_KEYS,
                      AdapterError, ConfigError, ZoneInfo, directive_lines, note_directive, parse_time)
 
@@ -97,9 +97,13 @@ class RoutingMixin:
         if agent != 'auto' and agent not in authorized:
             raise ConfigError(f'HQ-Agent {agent} is not an authorized provider ({", ".join(authorized)}).')
         if agent == 'auto' and strict == 'true':
-            raise ConfigError('HQ-Agent-Strict: true needs an explicit HQ-Agent (claude or codex).')
+            raise ConfigError('HQ-Agent-Strict: true needs an explicit HQ-Agent (claude, codex or opencode).')
         providers = authorized if agent == 'auto' else ([agent] if strict == 'true' else
                                                          [agent] + [p for p in authorized if p != agent])
+        if agent == 'opencode':
+            providers = ['opencode']  # an explicit pin is never silently substituted
+        elif len(providers) > 1:
+            providers = [p for p in providers if p != 'opencode']  # tried first only when eligible, below
         access = values.get('HQ-Access', self.defaults['access']).lower()
         if access not in ACCESS_LEVELS:
             raise ConfigError(f'HQ-Access must be one of {", ".join(ACCESS_LEVELS)}: {access[:40]!r}.')
@@ -165,6 +169,14 @@ class RoutingMixin:
             requirements = list(dict.fromkeys(requirements + [f'executor:{executor}']))
         if job:
             requirements = list(dict.fromkeys(requirements + registry.job_requirements(self.registry, job)))
+        # OpenCode (OpenRouter) is used when the operator lists it in `defaults.providers`: an explicit pin, or an
+        # unpinned task marked `HQ-Complexity: simple`, which keeps the other providers as fallback.
+        if agent == 'opencode':
+            requirements = list(dict.fromkeys(requirements + ['cli:opencode']))
+        elif (agent == 'auto' and strict == 'false' and 'opencode' in authorized
+              and opencode.classify(info.get('name'), info.get('notes'), values, requirements)
+              and (not self.workers_listed() or self.capability_gap(list(dict.fromkeys(requirements + ['cli:opencode']))) is None)):
+            providers = ['opencode'] + [p for p in providers if p != 'opencode']
         if len(requirements) > 20:
             raise ConfigError('Combined assignment requirements exceed the Coordinator limit of 20 labels.')
         lines = [f'Routing: agent {agent}{" (strict)" if strict == "true" else ""}, access {access}'

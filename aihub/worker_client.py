@@ -24,7 +24,7 @@ import urllib.parse
 import urllib.request
 import uuid
 
-from . import dispatch, registry, version, worker_health
+from . import dispatch, opencode, registry, version, worker_health
 
 # Provider error signatures only: a bare "429" or "quota" in ordinary output (code, docs, a report) is not a limit.
 QUOTA_PATTERN = re.compile(r"usage limit|hit your limit|rate.?limit(?:ed| (?:reached|exceeded|hit))|(?:exceeded|out of|exhausted)[^\n]{0,30}quota"
@@ -101,11 +101,39 @@ class Worker(DeliveryMixin):
         self.deploy_hooks = dict(deploy_hooks or {})  # name -> executable chosen by the operator, never the brief
         self.github_token_file = Path(github_token_file) if github_token_file else None  # read-only PAT (api:github)
         self.openrouter_key_file = Path(openrouter_key_file) if openrouter_key_file else None  # capped key (api:openrouter)
-        self.preflight = preflight or dispatch.preflight
+        self.preflight = preflight or self._preflight
+        self._budget = (0.0, None)  # (monotonic time, refusal text) of the last OpenRouter budget check
         self.access_denied = access_denied or ssh_denial
         self.run = run or dispatch._run
         for name in ('pending', 'rejected', 'interrupted'):
             (self.state / name).mkdir(parents=True, exist_ok=True, mode=0o700)
+
+    def _preflight(self, provider, model=None):
+        """Login preflight; OpenCode additionally needs the capped OpenRouter key with budget above the shared reserve."""
+        dispatch.preflight(provider)
+        if provider != 'opencode':
+            return
+        key = self.openrouter_key()
+        if not key:
+            raise dispatch.Error('OpenCode needs the OpenRouter key (api:openrouter) on this worker.')
+        return self._reserve(opencode.select_model() if model is None else model)
+
+    def _reserve(self, model):
+        """Paid models only: the shared capped key must keep the reserve. Free and BYOK models skip the check."""
+        if opencode.is_free(model) or model in opencode.BYOK_MODELS:
+            return
+        key = self.openrouter_key()
+        checked, refusal = self._budget
+        if time.monotonic() - checked > 300:
+            try:
+                request = urllib.request.Request('https://openrouter.ai/api/v1/key', headers={'Authorization': f'Bearer {key}'})
+                with urllib.request.urlopen(request, timeout=15) as response:
+                    refusal = opencode.budget_error(json.loads(response.read())['data'], model)
+            except (OSError, ValueError, KeyError, TypeError):
+                refusal = 'OpenRouter budget check failed; OpenCode not launched.'
+            self._budget = (time.monotonic(), refusal)
+        if refusal:
+            raise dispatch.Error(refusal)
 
     # Provider availability: login is observable; remaining quota is not.
     def provider_states(self):
@@ -162,7 +190,7 @@ class Worker(DeliveryMixin):
             labels.append('api:github')
         if self.openrouter_key():
             labels.append('api:openrouter')
-        labels += [f'cli:{p}' for p in self.providers if shutil.which(p)]
+        labels += [f'cli:{p}' for p in self.providers if shutil.which(p) and (p != 'opencode' or self.openrouter_key())]
         if self.repo and (self.repo / '.git').exists():
             labels.append('git-worktree')
             try:  # the standard facility is derived from the configured Hub repository, not granted by hand
@@ -412,6 +440,8 @@ class Worker(DeliveryMixin):
                                      **({'reset_at': known['reset_at']} if known.get('reset_at') else {}))
         try:
             self.preflight(provider)
+            if provider == 'opencode':
+                self._reserve(opencode.select_model(assignment['brief']))  # paid models only; free/BYOK skip it
         except dispatch.Error as error:
             return self._not_started(attempt, body, clip(str(error), 1000), provider, 'auth_required',
                                      'login preflight failed', observed_at=iso(utcnow()))
@@ -437,19 +467,34 @@ class Worker(DeliveryMixin):
         flags = {'cancelled': False, 'fenced': False}
         self.fence, self.fence_flags = (attempt, token), flags
         started = time.monotonic()
-        with tempfile.TemporaryDirectory() as scratch:
-            last = Path(scratch) / 'last-message.txt'
-            exit_code, output, stdout, timed_out = self.run(
-                dispatch.command(provider, prompt, workdir, last, shell=self.agent_shell,
-                                 web=self.web and dispatch.brief_web(assignment['brief']),
-                                 extra_dirs=[self.workdir] if self.agent_shell else ()),
-                workdir, {**{k: v for k, v in dispatch.child_env().items() if k != 'GIT_SSH_COMMAND'},
-                          'HQ_WORKER_URL': self.api.base_url, 'HQ_WORKER_TOKEN': self.api.token,
-                          **({'GH_TOKEN': gh} if (gh := self.github_token()) else {}),
-                          **({'OPENROUTER_API_KEY': ork} if (ork := self.openrouter_key()) else {})},
-                assignment['timeout_seconds'],
-                on_start=lambda process: self._heartbeat(process, attempt, token, stop, flags))
-            message = last.read_text() if last.exists() else None
+        timeout, hidden = assignment['timeout_seconds'], []
+        if provider == 'opencode':
+            # The model provider sees a worktree without private files and a minimal environment (no worker/GitHub token).
+            model = opencode.select_model(assignment['brief'])
+            web = self.web and dispatch.brief_web(assignment['brief'])
+            child_env = opencode.env(dispatch.child_env(), self.openrouter_key(), model, web, self.agent_shell)
+            timeout = min(timeout, opencode.MAX_SECONDS)
+            if git:
+                hidden = opencode.hide_private(lambda *a, **k: self._git(*a, hub_key=False, **k), workdir)
+        else:
+            child_env = {**{k: v for k, v in dispatch.child_env().items() if k != 'GIT_SSH_COMMAND'},
+                         'HQ_WORKER_URL': self.api.base_url, 'HQ_WORKER_TOKEN': self.api.token,
+                         **({'GH_TOKEN': gh} if (gh := self.github_token()) else {}),
+                         **({'OPENROUTER_API_KEY': ork} if (ork := self.openrouter_key()) else {})}
+        try:
+            with tempfile.TemporaryDirectory() as scratch:
+                last = Path(scratch) / 'last-message.txt'
+                exit_code, output, stdout, timed_out = self.run(
+                    dispatch.command(provider, prompt, workdir, last, shell=self.agent_shell,
+                                     web=self.web and dispatch.brief_web(assignment['brief']),
+                                     extra_dirs=[self.workdir] if self.agent_shell and provider != 'opencode' else (),
+                                     model=model if provider == 'opencode' else None),
+                    workdir, child_env, timeout,
+                    on_start=lambda process: self._heartbeat(process, attempt, token, stop, flags))
+                message = last.read_text() if last.exists() else None
+        finally:
+            if hidden:
+                opencode.restore_private(lambda *a, **k: self._git(*a, hub_key=False, **k), workdir, hidden)
         agent_end = time.monotonic()
         status, summary, error = dispatch.parse_result(
             provider, exit_code, timed_out, stdout, output, message, summary_limit=None)
@@ -458,7 +503,7 @@ class Worker(DeliveryMixin):
         validation = validate_required_files(workdir, assignment['brief'])
         if status == 'completed' and any(not item['valid'] for item in validation):
             status, error = 'failed', 'Required artifact validation failed; see validation.json.'
-        full = message or (summary if provider == 'claude' else None) or output
+        full = message or (summary if provider in ('claude', 'opencode') else None) or output
         artifacts = [self._artifact(name, text, media) for name, text, media in
                      (('report.md', full, 'text/markdown'), ('output.log', output, 'text/plain')) if text]
         artifacts.append(self._artifact('validation.json', json.dumps(validation, indent=2), 'application/json'))

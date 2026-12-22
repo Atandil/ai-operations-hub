@@ -22,7 +22,7 @@ from ..directives import GATE_KEYS, ROUTING_KEYS, TRAILING_DIRECTIVE, directive_
 # Integration labels only. Local-only execution needs coordinator-owned grants; ssh:* labels are routing hints.
 
 
-AGENTS = ('auto', 'claude', 'codex')
+AGENTS = ('auto', 'claude', 'codex', 'opencode')
 ACCESS_LEVELS = ('read-only', 'workspace-write', 'live-change')
 CONTINUATION = re.compile(r'(-[cwa]\d+)+$')  # suffix of a linked successor assignment's request key
 # Converging deployments (worker_client.CONVERGING_HOOKS): hook -> target whose running revision Coordinator reads.
